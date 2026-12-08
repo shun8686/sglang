@@ -35,9 +35,9 @@
 #
 # 可调环境变量：
 #   P_IPS / P_IFS           prefill 各节点 IP / HCCL 网卡（空格分隔，一一对应），
-#                           默认 "141.61.45.121" / "lo"
+#                           默认 "141.61.45.121" / "enp34s0f1"
 #   D_IPS / D_IFS           decode 各节点 IP / HCCL 网卡（空格分隔，一一对应），
-#                           默认 "141.61.45.122" / "lo"
+#                           默认 "141.61.45.122" / "enp34s0f1"
 #   GLOO_SOCKET_IFNAME      Gloo 通信网卡，默认 data0.3001
 #   MODEL_PATH              模型路径，默认 /mnt/share/weight/DeepSeek-V4.1-Flash-1017
 #   MOONCAKE_MASTER_PORT    L3 store master 端口，默认 50051
@@ -165,11 +165,11 @@ SERVED_MODEL_NAME=dsv4
 #   D_IPS="141.61.45.122" D_IFS="eth0" bash dsv41_a5_1p1d.sh
 # Prefill 节点
 read -r -a P_IPS <<< "${P_IPS:-141.61.45.105}"
-read -r -a P_IFS <<< "${P_IFS:-lo}"
+read -r -a P_IFS <<< "${P_IFS:-enp34s0f1}"
 
 # Decode 节点
 read -r -a D_IPS <<< "${D_IPS:-141.61.45.113}"
-read -r -a D_IFS <<< "${D_IFS:-lo}"
+read -r -a D_IFS <<< "${D_IFS:-enp34s0f1}"
 
 if [[ ${#P_IPS[@]} -ne ${#P_IFS[@]} || ${#D_IPS[@]} -ne ${#D_IFS[@]} ]]; then
   echo "ERROR: P_IPS/P_IFS 或 D_IPS/D_IFS 数量不一致"
