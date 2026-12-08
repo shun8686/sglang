@@ -11,11 +11,11 @@
 #   - L3 HiCache 只在 prefill 池开启：L2 host 池（--hicache-ratio）+ L3 Mooncake store
 #     （--hicache-storage-backend mooncake）；decode 池只做 PD 交接，不挂 L3
 #   - prefill 首节点自动后台拉起 mooncake_master 作为 store master，其余节点等待端口就绪，
-#     脚本退出时回收（日志 ${ROOT}/logs/mooncake_master.log）
+#     脚本退出时回收（日志 ${ROOT}/logs/<时间戳>/mooncake_master.log）
 #   - TENT / MemFabric 配置按本机 IP 生成到 /tmp（prefill: /tmp/memfabric_tent_p.json,
 #     decode: /tmp/memfabric_tent_d.json）
 #   - prefill 首节点还会后台拉起 sgl-router（默认 6611）作为 PD 请求入口，注册全部
-#     prefill / decode worker，脚本退出时一起回收（日志 ${ROOT}/logs/router.log）
+#     prefill / decode worker，脚本退出时一起回收（日志 ${ROOT}/logs/<时间戳>/router.log）
 #     请求入口：http://<P_MASTER>:6611
 
 # ===== Cleanup =====
@@ -23,6 +23,7 @@ unset https_proxy http_proxy HTTPS_PROXY HTTP_PROXY ASCEND_LAUNCH_BLOCKING
 pkill -9 python 2>/dev/null || true
 pkill -9 sglang 2>/dev/null || true
 pkill -9 VLLM   2>/dev/null || true
+pkill -9 sgl-router 2>/dev/null || true
 pkill -9 mooncake_master 2>/dev/null || true
 
 source /usr/local/memfabric_hybrid/set_env.sh
@@ -63,13 +64,17 @@ export ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE=true
 MOONCAKE_MASTER_PORT=${MOONCAKE_MASTER_PORT:-50051}
 MOONCAKE_METRICS_PORT=${MOONCAKE_METRICS_PORT:-9003}
 MOONCAKE_MASTER_TIMEOUT=${MOONCAKE_MASTER_TIMEOUT:-600}
+# store 读（BatchGet）的 lease 有效期(ms)。A5 上 L3 大页传输可能超过 mooncake 默认 5s，
+# 过期会刷 LEASE_EXPIRED、storage 命中率恒为 0；官方 GLM-5.3 配方取 10000
+MOONCAKE_KV_LEASE_TTL_MS=${MOONCAKE_KV_LEASE_TTL_MS:-10000}
 # 整个 store 池的段大小（按 tp*pp 均分给各 rank），只支持字节数或 gb 后缀
 L3_SEGMENT_SIZE=${L3_SEGMENT_SIZE:-16gb}
 # PD 请求入口 (sgl-router, 只在 prefill 首节点启动；server 占用 8000, router 用 6611)
 ROUTER_PORT=${ROUTER_PORT:-6611}
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-LOGS_DIR="${ROOT}/logs"
+# 每次运行写独立子目录 logs/<时间戳>/，避免覆盖历史日志
+LOGS_DIR="${ROOT}/logs/$(date +%Y%m%d_%H%M%S)"
 mkdir -p "${LOGS_DIR}"
 
 # ===== Model Config =====
@@ -200,6 +205,7 @@ for i in "${!P_IPS[@]}"; do
         --metrics_host=127.0.0.1 \
         --metrics_port="${MOONCAKE_METRICS_PORT}" \
         --eviction_high_watermark_ratio=0.95 \
+        --default_kv_lease_ttl "${MOONCAKE_KV_LEASE_TTL_MS}" \
         > "${LOGS_DIR}/mooncake_master.log" 2>&1 &
       MOONCAKE_MASTER_PID=$!
     fi
@@ -281,7 +287,7 @@ for i in "${!P_IPS[@]}"; do
       --enable-hierarchical-cache \
       --hicache-io-backend kernel_ascend \
       --hicache-ratio 1.2 \
-      --hicache-mem-layout page_first \
+      --hicache-mem-layout layer_first \
       --hicache-write-policy write_through \
       --hicache-storage-prefetch-policy wait_complete \
       --hicache-storage-backend mooncake \

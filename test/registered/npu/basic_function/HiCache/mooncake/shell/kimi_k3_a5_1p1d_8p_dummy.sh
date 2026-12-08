@@ -137,16 +137,23 @@ else
     DUMMY_OVERRIDE='{}'
 fi
 
-# 有 tokenizer 就用；没有则跳过初始化（dummy 只验证 PD 链路，请求需带 input_ids）。
-# 未显式设置 TOKENIZER_PATH 时，若 MODEL_PATH 下存在 tokenizer 文件则自动启用。
+# 有完整 tokenizer 就用；否则跳过初始化（dummy 只验证 PD 链路，请求需带 input_ids）。
+# 只有 tokenizer.json 而没有 tokenizer_config.json 时不能自动启用：sglang 读不到
+# tokenizer_config.json 会把这个本地目录当成 HF repo id 去下载，直接抛 HFValidationError。
 if [ -z "${TOKENIZER_PATH:-}" ]; then
+    TOKENIZER_FILES_FOUND=0
     for f in tokenizer.json tokenizer.model tiktoken.model vocab.json; do
         if [ -f "$MODEL_PATH/$f" ]; then
-            TOKENIZER_PATH="$MODEL_PATH"
-            echo "Detected tokenizer files in MODEL_PATH, enabling tokenizer init."
+            TOKENIZER_FILES_FOUND=1
             break
         fi
     done
+    if [ "$TOKENIZER_FILES_FOUND" = "1" ] && [ -f "$MODEL_PATH/tokenizer_config.json" ]; then
+        TOKENIZER_PATH="$MODEL_PATH"
+        echo "Detected complete tokenizer in MODEL_PATH, enabling tokenizer init."
+    else
+        echo "Skip tokenizer init: need tokenizer_config.json plus a tokenizer file in MODEL_PATH."
+    fi
 fi
 TOKENIZER_ARGS=(--skip-tokenizer-init)
 if [ -n "${TOKENIZER_PATH:-}" ]; then
@@ -222,7 +229,9 @@ if ! python3 -c "import ctypes; ctypes.CDLL('libmf_smem.so')" >/dev/null 2>&1; t
     echo "      请确认 memfabric 安装路径，或手动 export LD_LIBRARY_PATH=<memfabric_hybrid/lib>:\$LD_LIBRARY_PATH"
 fi
 
-mkdir -p logs
+# 每次运行写独立子目录 logs/<时间戳>/，避免覆盖历史日志
+LOGS_DIR="logs/$(date +%Y%m%d_%H%M%S)"
+mkdir -p "$LOGS_DIR"
 
 LOCAL_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
 LOCAL_IP=${LOCAL_IP:-127.0.0.1}
@@ -326,12 +335,12 @@ wait_tcp() {
             return 0
         fi
         if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
-            echo "Error: ${name} 进程已退出，见 logs/${name}.log"
+            echo "Error: ${name} 进程已退出，见 ${LOGS_DIR}/${name}.log"
             return 1
         fi
         sleep 3
     done
-    echo "Error: ${name} 在 ${SERVER_START_TIMEOUT}s 内未监听 ${host}:${port}，见 logs/${name}.log"
+    echo "Error: ${name} 在 ${SERVER_START_TIMEOUT}s 内未监听 ${host}:${port}，见 ${LOGS_DIR}/${name}.log"
     return 1
 }
 
@@ -342,7 +351,7 @@ mooncake_master \
     --metrics_host=127.0.0.1 \
     --metrics_port="$MOONCAKE_METRICS_PORT" \
     --eviction_high_watermark_ratio=0.95 \
-    > logs/mooncake_master.log 2>&1 &
+    > "${LOGS_DIR}/mooncake_master.log" 2>&1 &
 PIDS+=($!)
 master_pid=$!
 wait_tcp mooncake_master 127.0.0.1 "$MOONCAKE_MASTER_PORT" "$master_pid" || { cleanup; exit 1; }
@@ -361,7 +370,7 @@ sglang serve \
     --disaggregation-bootstrap-port "$BOOTSTRAP_PORT" \
     --chunked-prefill-size 4096 \
     --port "$PREFILL_PORT" \
-    > logs/prefill.log 2>&1 &
+    > "${LOGS_DIR}/prefill.log" 2>&1 &
 PIDS+=($!)
 prefill_pid=$!
 
@@ -372,7 +381,7 @@ sglang serve \
     --disaggregation-mode decode \
     --disaggregation-transfer-backend mooncake \
     --port "$DECODE_PORT" \
-    > logs/decode.log 2>&1 &
+    > "${LOGS_DIR}/decode.log" 2>&1 &
 PIDS+=($!)
 decode_pid=$!
 
@@ -392,15 +401,15 @@ sgl-router \
     --worker-urls "http://127.0.0.1:${PREFILL_PORT}" "http://127.0.0.1:${DECODE_PORT}" \
     --host 0.0.0.0 --port "$ROUTER_PORT" \
     --disable-circuit-breaker \
-    > logs/router.log 2>&1 &
+    > "${LOGS_DIR}/router.log" 2>&1 &
 PIDS+=($!)
 
 echo
 echo "Single-node 1P1D is up:"
-echo "  prefill : devices ${P_NPU_DEVICES}, port ${PREFILL_PORT}, log logs/prefill.log"
-echo "  decode  : devices ${D_NPU_DEVICES}, port ${DECODE_PORT}, log logs/decode.log"
-echo "  router  : port ${ROUTER_PORT}, log logs/router.log"
-echo "  store   : mooncake_master ${LOCAL_IP}:${MOONCAKE_MASTER_PORT}, log logs/mooncake_master.log"
+echo "  prefill : devices ${P_NPU_DEVICES}, port ${PREFILL_PORT}, log ${LOGS_DIR}/prefill.log"
+echo "  decode  : devices ${D_NPU_DEVICES}, port ${DECODE_PORT}, log ${LOGS_DIR}/decode.log"
+echo "  router  : port ${ROUTER_PORT}, log ${LOGS_DIR}/router.log"
+echo "  store   : mooncake_master ${LOCAL_IP}:${MOONCAKE_MASTER_PORT}, log ${LOGS_DIR}/mooncake_master.log"
 echo "  request : http://127.0.0.1:${ROUTER_PORT}"
 echo "Ctrl-C to stop all processes."
 

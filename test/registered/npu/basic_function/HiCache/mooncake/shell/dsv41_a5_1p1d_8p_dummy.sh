@@ -3,6 +3,7 @@
 # 启动前清掉上一轮残留进程
 pkill -9 python || true
 pkill -9 sglang || true
+pkill -9 sgl-router 2>/dev/null || true
 
 # A5 机型: 单节点 8 卡, 1P1D PD 分离 (prefill 0-3 / decode 4-7)
 # 由 dsv41_a5_1p1d_16p_real.sh (双机 1P1D) 改造为单机版: 同一台机器上分别拉起 prefill / decode
@@ -319,7 +320,9 @@ if [ "$PORT_GAP" -lt 16 ]; then
     exit 1
 fi
 
-mkdir -p logs
+# 每次运行写独立子目录 logs/<时间戳>/，避免覆盖历史日志
+LOGS_DIR="logs/$(date +%Y%m%d_%H%M%S)"
+mkdir -p "$LOGS_DIR"
 
 LOCAL_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
 LOCAL_IP=${LOCAL_IP:-127.0.0.1}
@@ -428,12 +431,12 @@ wait_tcp() {
             return 0
         fi
         if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
-            echo "Error: ${name} 进程已退出，见 logs/${name}.log"
+            echo "Error: ${name} 进程已退出，见 ${LOGS_DIR}/${name}.log"
             return 1
         fi
         sleep 3
     done
-    echo "Error: ${name} 在 ${SERVER_START_TIMEOUT}s 内未监听 ${host}:${port}，见 logs/${name}.log"
+    echo "Error: ${name} 在 ${SERVER_START_TIMEOUT}s 内未监听 ${host}:${port}，见 ${LOGS_DIR}/${name}.log"
     return 1
 }
 
@@ -460,12 +463,12 @@ PY
             return 0
         fi
         if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
-            echo "Error: ${name} 进程已退出，见 logs/${name}.log"
+            echo "Error: ${name} 进程已退出，见 ${LOGS_DIR}/${name}.log"
             return 1
         fi
         sleep 5
     done
-    echo "Error: ${name} 在 ${SERVER_START_TIMEOUT}s 内未返回 /server_info 的 disaggregation_mode，见 logs/${name}.log"
+    echo "Error: ${name} 在 ${SERVER_START_TIMEOUT}s 内未返回 /server_info 的 disaggregation_mode，见 ${LOGS_DIR}/${name}.log"
     return 1
 }
 
@@ -474,7 +477,7 @@ ASCEND_RT_VISIBLE_DEVICES="$P_NPU_DEVICES" \
 python3 -m sglang.launch_server \
     "${COMMON_ARGS[@]}" \
     "${PREFILL_ARGS[@]}" \
-    > logs/prefill.log 2>&1 &
+    > "${LOGS_DIR}/prefill.log" 2>&1 &
 PIDS+=($!)
 prefill_pid=$!
 
@@ -483,7 +486,7 @@ ASCEND_RT_VISIBLE_DEVICES="$D_NPU_DEVICES" \
 python3 -m sglang.launch_server \
     "${COMMON_ARGS[@]}" \
     "${DECODE_ARGS[@]}" \
-    > logs/decode.log 2>&1 &
+    > "${LOGS_DIR}/decode.log" 2>&1 &
 PIDS+=($!)
 decode_pid=$!
 
@@ -505,14 +508,14 @@ sgl-router \
     --worker-urls "http://127.0.0.1:${PREFILL_PORT}" "http://127.0.0.1:${DECODE_PORT}" \
     --host 0.0.0.0 --port "$ROUTER_PORT" \
     --disable-circuit-breaker \
-    > logs/router.log 2>&1 &
+    > "${LOGS_DIR}/router.log" 2>&1 &
 PIDS+=($!)
 
 echo
 echo "Single-node 1P1D is up:"
-echo "  prefill : devices ${P_NPU_DEVICES}, port ${PREFILL_PORT}, log logs/prefill.log"
-echo "  decode  : devices ${D_NPU_DEVICES}, port ${DECODE_PORT}, log logs/decode.log"
-echo "  router  : port ${ROUTER_PORT}, log logs/router.log"
+echo "  prefill : devices ${P_NPU_DEVICES}, port ${PREFILL_PORT}, log ${LOGS_DIR}/prefill.log"
+echo "  decode  : devices ${D_NPU_DEVICES}, port ${DECODE_PORT}, log ${LOGS_DIR}/decode.log"
+echo "  router  : port ${ROUTER_PORT}, log ${LOGS_DIR}/router.log"
 echo "  request : http://127.0.0.1:${ROUTER_PORT}"
 echo "Ctrl-C to stop all processes."
 

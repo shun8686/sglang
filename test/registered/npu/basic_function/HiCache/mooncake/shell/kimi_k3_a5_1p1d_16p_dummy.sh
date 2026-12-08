@@ -35,14 +35,14 @@
 #      D 节点执行：bash kimi_k3_a5_1p1d_16p_dummy.sh     # 起 decode
 #   3. prefill 首节点会自动后台拉起 sgl-router（默认 8000 端口），注册全部
 #      prefill / decode worker；请求入口：http://<P_IP>:8000
-#      （router 日志见 ${ROOT}/logs/router.log；router 会在 worker 未就绪时周期性重试）
+#      （router 日志见 ${ROOT}/logs/<时间戳>/router.log；router 会在 worker 未就绪时周期性重试）
 #   4. dummy 模式默认 --skip-tokenizer-init，服务端只接受 input_ids；请求必须走
 #      router http://<P_IP>:8000（PD 的 decode 需要 router 注入 bootstrap_host/
 #      bootstrap_port/bootstrap_room，直连 30000 端口不会完成交接）。
 #   5. 缓存命中率：--enable-cache-report 已开启，可查看 /metrics 中的
 #      cache hit（L2 host）与 storage hit（L3）计数。
-#      服务日志（tee 同时输出到终端）：${ROOT}/logs/prefill.log、logs/decode.log、
-#      logs/router.log、logs/mooncake_master.log。
+#      服务日志（tee 同时输出到终端）：${ROOT}/logs/<时间戳>/prefill.log、decode.log、
+#      router.log、mooncake_master.log。
 #   6. 缓存命中率压测：MODEL=<tokenizer 目录> bash kimi_k3_a5_bench_cache_hit.sh l3
 #      （host | l3 | all）
 #
@@ -74,6 +74,7 @@ unset https_proxy http_proxy HTTPS_PROXY HTTP_PROXY ASCEND_LAUNCH_BLOCKING
 pkill -9 python  2>/dev/null || true
 pkill -9 sglang 2>/dev/null || true
 pkill -9 VLLM   2>/dev/null || true
+pkill -9 sgl-router 2>/dev/null || true
 pkill -9 mooncake_master 2>/dev/null || true
 
 # ===== Environment =====
@@ -95,8 +96,8 @@ unset ASCEND_MF_STORE_URL
 
 # ===== 动态库路径 =====
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-# 所有日志统一写到脚本目录下的 logs/
-LOGS_DIR="${ROOT}/logs"
+# 每次运行写独立子目录 logs/<时间戳>/，避免覆盖历史日志
+LOGS_DIR="${ROOT}/logs/$(date +%Y%m%d_%H%M%S)"
 mkdir -p "${LOGS_DIR}"
 MOONCAKE_PACKAGE_DIR="$(python3 -c 'import pathlib,mooncake; print(pathlib.Path(mooncake.__file__).parent)' | tail -1)"
 MEMFABRIC_PACKAGE_DIR="$(python3 -c 'import pathlib,memfabric_hybrid; print(pathlib.Path(memfabric_hybrid.__file__).parent)' | tail -1)"
@@ -213,16 +214,23 @@ else
   DUMMY_OVERRIDE='{}'
 fi
 
-# 有 tokenizer 就用；没有则跳过初始化（dummy 只验证 PD 链路，请求需带 input_ids）。
-# 未显式设置 TOKENIZER_PATH 时，若 MODEL_PATH 下存在 tokenizer 文件则自动启用。
+# 有完整 tokenizer 就用；否则跳过初始化（dummy 只验证 PD 链路，请求需带 input_ids）。
+# 只有 tokenizer.json 而没有 tokenizer_config.json 时不能自动启用：sglang 读不到
+# tokenizer_config.json 会把这个本地目录当成 HF repo id 去下载，直接抛 HFValidationError。
 if [ -z "${TOKENIZER_PATH:-}" ]; then
+  TOKENIZER_FILES_FOUND=0
   for f in tokenizer.json tokenizer.model tiktoken.model vocab.json; do
     if [ -f "$MODEL_PATH/$f" ]; then
-      TOKENIZER_PATH="$MODEL_PATH"
-      echo "Detected tokenizer files in MODEL_PATH, enabling tokenizer init."
+      TOKENIZER_FILES_FOUND=1
       break
     fi
   done
+  if [ "$TOKENIZER_FILES_FOUND" = "1" ] && [ -f "$MODEL_PATH/tokenizer_config.json" ]; then
+    TOKENIZER_PATH="$MODEL_PATH"
+    echo "Detected complete tokenizer in MODEL_PATH, enabling tokenizer init."
+  else
+    echo "Skip tokenizer init: need tokenizer_config.json plus a tokenizer file in MODEL_PATH."
+  fi
 fi
 TOKENIZER_ARGS=(--skip-tokenizer-init)
 if [ -n "${TOKENIZER_PATH:-}" ]; then

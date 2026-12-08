@@ -27,11 +27,11 @@
 #      D 节点执行：bash dsv41_a5_1p1d_16p_real.sh     # 起 decode
 #   3. prefill 首节点会自动后台拉起 sgl-router（默认 8000 端口），注册全部
 #      prefill / decode worker；请求入口：http://<P_IP>:8000
-#      （router 日志见 ${ROOT}/logs/router.log；router 会在 worker 未就绪时周期性重试）
+#      （router 日志见 ${ROOT}/logs/<时间戳>/router.log；router 会在 worker 未就绪时周期性重试）
 #   4. 缓存命中率：--enable-cache-report 已开启，可查看 /metrics 中的
 #      cache hit（L2 host）与 storage hit（L3）计数。
-#      服务日志（tee 同时输出到终端）：${ROOT}/logs/prefill.log、logs/decode.log、
-#      logs/router.log、logs/mooncake_master.log。
+#      服务日志（tee 同时输出到终端）：${ROOT}/logs/<时间戳>/prefill.log、decode.log、
+#      router.log、mooncake_master.log。
 #
 # 可调环境变量：
 #   P_IPS / P_IFS           prefill 各节点 IP / HCCL 网卡（空格分隔，一一对应），
@@ -55,6 +55,7 @@ unset https_proxy http_proxy HTTPS_PROXY HTTP_PROXY ASCEND_LAUNCH_BLOCKING
 pkill -9 python  2>/dev/null || true
 pkill -9 sglang 2>/dev/null || true
 pkill -9 VLLM   2>/dev/null || true
+pkill -9 sgl-router 2>/dev/null || true
 pkill -9 mooncake_master 2>/dev/null || true
 
 
@@ -108,8 +109,8 @@ export SGLANG_DSPARK_NVLINK_VOCAB_GATHER=0
 
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-# 所有日志统一写到脚本目录下的 logs/
-LOGS_DIR="${ROOT}/logs"
+# 每次运行写独立子目录 logs/<时间戳>/，避免覆盖历史日志
+LOGS_DIR="${ROOT}/logs/$(date +%Y%m%d_%H%M%S)"
 mkdir -p "${LOGS_DIR}"
 MOONCAKE_PACKAGE_DIR="$(python3 -c 'import pathlib,mooncake; print(pathlib.Path(mooncake.__file__).parent)' | tail -1)"
 MEMFABRIC_PACKAGE_DIR="$(python3 -c 'import pathlib,memfabric_hybrid; print(pathlib.Path(memfabric_hybrid.__file__).parent)' | tail -1)"
