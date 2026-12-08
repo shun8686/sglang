@@ -5,12 +5,12 @@ pkill -9 python || true
 pkill -9 sglang || true
 
 # A5 机型: 单节点 8 卡, 1P1D PD 分离 (prefill 0-3 / decode 4-7)
-# 由 dsv41_a5.sh (单实例 tp8 / dp8) 改造: 同一台机器上分别拉起 prefill / decode
+# 由 dsv41_a5_1p1d_16p_real.sh (双机 1P1D) 改造为单机版: 同一台机器上分别拉起 prefill / decode
 # 两个 SGLang 实例和 sgl-router, PD KV 通过 mooncake (TENT / MemFabric) 传输。
 # DSPARK 投机、图模式保持与原脚本一致。
 #
 # 用法:
-#   bash dsv41_a5_single_node_pd.sh
+#   bash dsv41_a5_1p1d_8p_dummy.sh
 #   # 就绪后请求 router: http://127.0.0.1:8000
 #
 # 常用环境变量:
@@ -353,7 +353,7 @@ export MC_TENT_CONF=/tmp/memfabric_tent.json
 # ---------------------------------------------------------------------------
 # 启动参数
 # ---------------------------------------------------------------------------
-# 两个池共享的参数（来自 dsv41_a5.sh 单实例配置）
+# 两个池共享的参数（沿用 dsv41_a5_1p1d_16p_real.sh 的模型配置）
 COMMON_ARGS=(
     --model-path "$MODEL_PATH"
     --served-model-name "$SERVED_MODEL_NAME"

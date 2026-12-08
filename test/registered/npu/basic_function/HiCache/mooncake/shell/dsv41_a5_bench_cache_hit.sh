@@ -1,7 +1,7 @@
 #!/bin/bash
 # DeepSeek-V4.1 缓存命中率压测：sglang.benchmark.serving + generated-shared-prefix（GSP）
 #
-# 参考 kimi_k3_bench_cache_hit.sh 改写，面向 dsv41_a5*.sh 拉起的单机/PD dummy 部署
+# 参考 kimi_k3_a5_bench_cache_hit.sh 改写，面向 dsv41_a5*.sh 拉起的单机/PD dummy 部署
 # （服务端可 --load-format dummy，只跑随机权重）。共享前缀场景下，同一个 system prompt
 # 的重复请求会依次命中 L1 device / L2 host / L3 storage，脚本跑完打印 “Cache Hit Details”。
 #

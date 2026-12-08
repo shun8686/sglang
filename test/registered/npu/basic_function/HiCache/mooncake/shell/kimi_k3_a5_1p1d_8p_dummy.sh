@@ -1,12 +1,8 @@
 #!/bin/bash
-# Kimi-K3 dummy 权重 · 单机 1P1D PD 分离启动脚本（L3 关闭版）
+# Kimi-K3 dummy 权重 · 单机 1P1D PD 分离启动脚本
 #
-# 一台 8 卡机器上同时跑 prefill + decode（默认各占 4 卡），并自动拉起 sgl-router。
-#
-# 与 kimi_k3_single_node_pd_dummy.sh 的唯一区别：关闭 L3 HiCache（mooncake store）。
-# 原因：A5 上 mooncake L3 store 的多 rank TENT 客户端会在 device_urma 下卡在
-# memfabric P2P 建链（HcommChannelGetStatus TIMEOUT / link degrade to IDLE），
-# 导致 prefill 一直起不来；本脚本只保留 L2 host HiCache，不再连 mooncake master。
+# 一台 8 卡机器上同时跑 prefill + decode（默认各占 4 卡），并自动拉起
+# mooncake_master（L3 store）和 sgl-router，进程退出时一起清理。
 #
 # 权重不读真实 checkpoint：--load-format dummy 随机初始化，模型结构只依赖
 # config.json。默认用 --json-model-override-args 把 K3 裁成小模型（层数/专家数/
@@ -14,9 +10,9 @@
 #
 # 用法：
 #   export MODEL_PATH=/path/to/dir      # 必填，目录下需已有 config.json
-#   bash kimi_k3_single_node_pd_dummy_no_l3.sh
+#   bash kimi_k3_a5_1p1d_8p_dummy.sh
 #   # 就绪后请求 router：http://127.0.0.1:8000
-#   # 缓存命中率压测（只会命中 L1/L2）：HOST=127.0.0.1 PORT=8000 bash kimi_k3_bench_cache_hit.sh host
+#   # 缓存命中率压测：HOST=127.0.0.1 PORT=8000 bash kimi_k3_a5_bench_cache_hit.sh l3
 #
 # 常用环境变量：
 #   MODEL_PATH        模型目录（必填，使用者提供，脚本不会创建或拷贝）
@@ -26,12 +22,10 @@
 #   TOKENIZER_PATH    有 tokenizer 时启用文本输入（默认 --skip-tokenizer-init）
 #   DUMMY_TRUNCATE=0  保留全量结构（全量 dummy 权重一般放不下）
 #   HICACHE_RATIO     L2 host 池倍率，默认 1.2
-#   PREFILL_PORT / DECODE_PORT / ROUTER_PORT / BOOTSTRAP_PORT
+#   L3_SEGMENT_SIZE   L3 每 rank 段大小，默认 8gb（不支持 mb 后缀）
+#   PREFILL_PORT / DECODE_PORT / ROUTER_PORT / BOOTSTRAP_PORT / MOONCAKE_MASTER_PORT
 #   SERVER_START_TIMEOUT  等服务就绪的超时秒数，默认 1800
 #   NIC_NAME          HCCL/GLOO 网卡，默认 enp35s0f2（单机也可用 lo）
-#
-# 以后要恢复 L3：参考 kimi_k3_single_node_pd_dummy.sh 里的 HICACHE_ARGS /
-# L3_CONFIG / mooncake_master 启动段，并确认 mooncake store 的跨 rank 建链可用。
 
 set -o pipefail
 
@@ -56,7 +50,10 @@ PREFILL_PORT=${PREFILL_PORT:-30000}
 DECODE_PORT=${DECODE_PORT:-30001}
 ROUTER_PORT=${ROUTER_PORT:-8000}
 BOOTSTRAP_PORT=${BOOTSTRAP_PORT:-8998}
+MOONCAKE_MASTER_PORT=${MOONCAKE_MASTER_PORT:-50051}
+MOONCAKE_METRICS_PORT=${MOONCAKE_METRICS_PORT:-9003}
 
+L3_SEGMENT_SIZE=${L3_SEGMENT_SIZE:-8gb}
 HICACHE_RATIO=${HICACHE_RATIO:-1.2}
 SERVER_START_TIMEOUT=${SERVER_START_TIMEOUT:-1800}
 
@@ -221,7 +218,7 @@ if [ -n "$MEMFABRIC_LD_DIRS" ]; then
     export LD_LIBRARY_PATH="${MEMFABRIC_LD_DIRS}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 fi
 if ! python3 -c "import ctypes; ctypes.CDLL('libmf_smem.so')" >/dev/null 2>&1; then
-    echo "WARN: 仍无法加载 libmf_smem.so，PD 的 MemFabric 传输可能失败。"
+    echo "WARN: 仍无法加载 libmf_smem.so，PD/L3 的 MemFabric 传输可能失败。"
     echo "      请确认 memfabric 安装路径，或手动 export LD_LIBRARY_PATH=<memfabric_hybrid/lib>:\$LD_LIBRARY_PATH"
 fi
 
@@ -287,14 +284,21 @@ COMMON_ARGS=(
     "${TOKENIZER_ARGS[@]}"
 )
 
-# L2 host HiCache（不含 L3 store）：prefill 侧共享前缀命中 L1 device / L2 host
-L2_ARGS=(
+# L3 HiCache 只在 prefill 池开启：L2 host 池 + L3 mooncake store 两级
+HICACHE_ARGS=(
     --enable-hierarchical-cache
     --hicache-io-backend kernel_ascend
     --enable-cache-report
     --hicache-ratio "$HICACHE_RATIO"
     --hicache-write-policy write_through
     --hicache-mem-layout layer_first
+    --hicache-storage-prefetch-policy wait_complete
+    --hicache-storage-backend mooncake
+)
+
+L3_CONFIG=$(cat <<EOF
+{"master_server_address":"${LOCAL_IP}:${MOONCAKE_MASTER_PORT}","metadata_server":"P2PHANDSHAKE","protocol":"ascend","global_segment_size":"${L3_SEGMENT_SIZE}","local_hostname":"${LOCAL_IP}","extra_backend_tag":"single-node-1p1d-kimi-k3-dummy"}
+EOF
 )
 
 # ---------------------------------------------------------------------------
@@ -331,11 +335,27 @@ wait_tcp() {
     return 1
 }
 
-# 1. prefill（只占 P_NPU_DEVICES，开启 L2 HiCache，不连 L3 store）
+# 1. L3 store master（prefill 的 store client 不会重试，必须先就绪）
+mooncake_master \
+    --rpc_address=0.0.0.0 \
+    --rpc_port="$MOONCAKE_MASTER_PORT" \
+    --metrics_host=127.0.0.1 \
+    --metrics_port="$MOONCAKE_METRICS_PORT" \
+    --eviction_high_watermark_ratio=0.95 \
+    > logs/mooncake_master.log 2>&1 &
+PIDS+=($!)
+master_pid=$!
+wait_tcp mooncake_master 127.0.0.1 "$MOONCAKE_MASTER_PORT" "$master_pid" || { cleanup; exit 1; }
+
+# 2. prefill（只占 P_NPU_DEVICES，开启 L3）
 ASCEND_RT_VISIBLE_DEVICES="$P_NPU_DEVICES" \
+MF_STORE_PROTOCOL="${MF_STORE_PROTOCOL:-device_urma}" \
+SGLANG_HICACHE_MOONCAKE_REUSE_TE=0 \
+MOONCAKE_LOCAL_HOSTNAME="$LOCAL_IP" \
 sglang serve \
     "${COMMON_ARGS[@]}" \
-    "${L2_ARGS[@]}" \
+    "${HICACHE_ARGS[@]}" \
+    --hicache-storage-backend-extra-config "$L3_CONFIG" \
     --disaggregation-mode prefill \
     --disaggregation-transfer-backend mooncake \
     --disaggregation-bootstrap-port "$BOOTSTRAP_PORT" \
@@ -345,7 +365,7 @@ sglang serve \
 PIDS+=($!)
 prefill_pid=$!
 
-# 2. decode（只占 D_NPU_DEVICES）
+# 3. decode（只占 D_NPU_DEVICES）
 ASCEND_RT_VISIBLE_DEVICES="$D_NPU_DEVICES" \
 sglang serve \
     "${COMMON_ARGS[@]}" \
@@ -356,7 +376,7 @@ sglang serve \
 PIDS+=($!)
 decode_pid=$!
 
-# 3. 等 prefill/decode 起来后再起 router（router 本身也会重试注册）
+# 4. 等 prefill/decode 起来后再起 router（router 本身也会重试注册）
 wait_tcp prefill 127.0.0.1 "$PREFILL_PORT" "$prefill_pid" || { cleanup; exit 1; }
 wait_tcp decode 127.0.0.1 "$DECODE_PORT" "$decode_pid" || { cleanup; exit 1; }
 
@@ -376,10 +396,11 @@ sgl-router \
 PIDS+=($!)
 
 echo
-echo "Single-node 1P1D is up (L3 disabled, L2 HiCache only):"
+echo "Single-node 1P1D is up:"
 echo "  prefill : devices ${P_NPU_DEVICES}, port ${PREFILL_PORT}, log logs/prefill.log"
 echo "  decode  : devices ${D_NPU_DEVICES}, port ${DECODE_PORT}, log logs/decode.log"
 echo "  router  : port ${ROUTER_PORT}, log logs/router.log"
+echo "  store   : mooncake_master ${LOCAL_IP}:${MOONCAKE_MASTER_PORT}, log logs/mooncake_master.log"
 echo "  request : http://127.0.0.1:${ROUTER_PORT}"
 echo "Ctrl-C to stop all processes."
 
