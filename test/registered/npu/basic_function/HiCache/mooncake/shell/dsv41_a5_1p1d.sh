@@ -75,7 +75,6 @@ source /usr/local/Ascend/nnal/atb/set_env.sh
 
 
 # ===== Environment =====
-export PYTHONPATH=/mnt/share/s00999451/sglang/python:$PYTHONPATH
 
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export STREAMS_PER_DEVICE=32

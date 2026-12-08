@@ -93,9 +93,6 @@ source /usr/local/Ascend/nnal/atb/set_env.sh
 # mooncake PD 传输走 TENT，不设置旧的 ascend memfabric store URL
 unset ASCEND_MF_STORE_URL
 
-# ===== Environment =====
-export PYTHONPATH=/mnt/share/s00999451/sglang/python:$PYTHONPATH
-
 # ===== 动态库路径 =====
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 MOONCAKE_PACKAGE_DIR="$(python3 -c 'import pathlib,mooncake; print(pathlib.Path(mooncake.__file__).parent)' | tail -1)"
