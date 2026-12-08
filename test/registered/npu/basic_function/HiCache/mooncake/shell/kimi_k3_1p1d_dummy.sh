@@ -29,8 +29,8 @@
 #
 # 使用方法：
 #   1. 节点 IP / 网卡默认值见 "Cluster Config" 段, 可通过环境变量覆盖（多节点用空格分隔）：
-#        MODEL_PATH=/path/to/dir P_IPS="141.61.94.103" P_IFS="enp34s0f1" \
-#          D_IPS="141.61.94.111" D_IFS="enp34s0f1" bash kimi_k3_1p1d_dummy.sh
+#        MODEL_PATH=/path/to/dir P_IPS="141.61.45.105" P_IFS="enp34s0f1" \
+#          D_IPS="141.61.45.113" D_IFS="enp34s0f1" bash kimi_k3_1p1d_dummy.sh
 #   2. P 节点执行：bash kimi_k3_1p1d_dummy.sh     # 起 prefill + mooncake_master + router
 #      D 节点执行：bash kimi_k3_1p1d_dummy.sh     # 起 decode
 #   3. prefill 首节点会自动后台拉起 sgl-router（默认 8000 端口），注册全部
@@ -48,9 +48,9 @@
 #
 # 可调环境变量：
 #   P_IPS / P_IFS           prefill 各节点 IP / HCCL 网卡（空格分隔，一一对应），
-#                           默认 "141.61.94.103" / "enp34s0f1"
+#                           默认 "141.61.45.105" / "enp34s0f1"
 #   D_IPS / D_IFS           decode 各节点 IP / HCCL 网卡（空格分隔，一一对应），
-#                           默认 "141.61.94.111" / "enp34s0f1"
+#                           默认 "141.61.45.113" / "enp34s0f1"
 #   GLOO_SOCKET_IFNAME      Gloo 通信网卡，默认 data0.3001
 #   MODEL_PATH              模型目录，必填（需已含 config.json）
 #   TOKENIZER_PATH          有 tokenizer 时启用文本输入（默认在 MODEL_PATH 下自动探测）
@@ -232,14 +232,14 @@ fi
 # ================================================================
 
 # 节点 IP 与 HCCL 网卡, 支持外部环境变量覆盖, 多节点用空格分隔, IP 与网卡一一对应:
-#   P_IPS="141.61.94.103 141.61.94.104" P_IFS="enp34s0f1 enp34s0f1" \
-#   D_IPS="141.61.94.111" D_IFS="enp34s0f1" bash kimi_k3_1p1d_dummy.sh
+#   P_IPS="141.61.45.105 141.61.45.106" P_IFS="enp34s0f1 enp34s0f1" \
+#   D_IPS="141.61.45.113" D_IFS="enp34s0f1" bash kimi_k3_1p1d_dummy.sh
 # Prefill 节点
-read -r -a P_IPS <<< "${P_IPS:-141.61.94.103}"
+read -r -a P_IPS <<< "${P_IPS:-141.61.45.105}"
 read -r -a P_IFS <<< "${P_IFS:-enp34s0f1}"
 
 # Decode 节点
-read -r -a D_IPS <<< "${D_IPS:-141.61.94.111}"
+read -r -a D_IPS <<< "${D_IPS:-141.61.45.113}"
 read -r -a D_IFS <<< "${D_IFS:-enp34s0f1}"
 
 if [[ ${#P_IPS[@]} -ne ${#P_IFS[@]} || ${#D_IPS[@]} -ne ${#D_IFS[@]} ]]; then
