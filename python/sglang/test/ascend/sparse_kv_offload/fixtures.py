@@ -56,10 +56,21 @@ def single_rank_parallel_context():
 class IndexPool(MLATokenToKVPool):
     """Index-K-only pool adapter retaining the real manager/pool interface."""
 
-    def __init__(self, key: torch.Tensor, num_layers: int, page_size: int = 128):
+    def __init__(
+        self,
+        key: torch.Tensor,
+        num_layers: int,
+        page_size: int = 128,
+        *,
+        store_dtype: torch.dtype = torch.bfloat16,
+        kv_cache_dim: int = 512 + 64,
+        indexer_quant_mode: int | None = None,
+    ):
         self.key = key
         self.kv_lora_rank, self.qk_rope_head_dim = 512, 64
-        self.store_dtype = torch.bfloat16
+        self.store_dtype = store_dtype
+        self.kv_cache_dim = kv_cache_dim
+        self.indexer_quant_mode = indexer_quant_mode
         self.start_layer, self.layer_num = 0, num_layers
         self.page_size = page_size
         self.size = key.shape[0] * page_size - page_size
