@@ -1,0 +1,23 @@
+{
+  "cards": "0,1",
+  "cards_4": "0,1,2,3",
+  "work_dir": "/tmp/dcp-greybox",
+  "base_port": 31000,
+  "max_total_tokens": 4096,
+  "page_size": 1,
+  "mem_fraction_static": 0.2,
+  "cuda_graph_max_bs": 8,
+  "logprob_tol": 0.001,
+  "tiny_glm_dir": "/path/to/tiny-glm53",
+  "tiny_kimi_dir": "/path/to/tiny-kimi-k3",
+  "tiny_k31_dir": "/path/to/tiny-kimi-k31",
+  "spec_args": [
+    "--speculative-algorithm",
+    "NEXTN",
+    "--speculative-num-steps",
+    "3",
+    "--speculative-num-draft-tokens",
+    "4"
+  ],
+  "extra_common_args": []
+}
