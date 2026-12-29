@@ -33,7 +33,7 @@ python -m pytest \
 - `equivalence.py`：DCP 大小 1 与 2 的输出等价、图重放/逐算子、查询投影复制。
 - `speculative.py`：投机解码开/关一致性。
 - `dp_attention.py`：DCP 与注意力数据并行开关对比。
-- `hicache_l2.py`：主机内存层 KV 换出/换回。
+- `kv_cpu_copy.py`：DCP KV 池 CPU 拷贝/写回往返（非 HiCache 组合）。
 - `pd_separation.py`：预填充/解码分离。
 - `kimi_k31.py`：Kimi-K3.1 索引分片。
 - `extend_paths.py`：扩展阶段查询路径与键值收集路径。

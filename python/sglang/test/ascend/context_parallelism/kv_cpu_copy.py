@@ -1,10 +1,10 @@
-"""DCP + HiCache L2（NPU 串联，不跑模型）。
+"""DCP KV 池 CPU 拷贝/写回往返（NPU 串联，不跑模型）。
 
-随机 KV 写入池，读回（换出到主机内存），覆盖成哨兵值，写回（换回），再读回。
+随机 KV 写入池，拷贝到 CPU 内存读回；覆盖成哨兵值后写回，再读回。
 判据：读回的内容等于本 rank 负责的位置；写回后与换出前逐元素相同。
 
-用法：python hicache_l2.py --config cfg.json --dcp-rank 0 --card 0
-run_all.py 会用 rank 0 和 rank 1 各跑一次。
+用法：python kv_cpu_copy.py --config cfg.json --dcp-rank 0 --card 0
+测试入口会用 rank 0 和 rank 1 各跑一次。
 """
 import argparse
 import json
@@ -12,7 +12,7 @@ import os
 import sys
 from pathlib import Path
 
-NAME = 'dcp_hicache_l2'
+NAME = 'dcp_kv_cpu_copy'
 KV_LORA = 512
 ROPE = 64
 LAYERS = 2
@@ -29,7 +29,12 @@ def main():
     args = parser.parse_args()
     with open(args.config, encoding='utf-8') as f:
         cfg = json.load(f)
-    c = int(cfg.get('hicache_dcp_size', cfg.get('g4_dcp_size', 2)))
+    c = int(
+        cfg.get(
+            'kv_cpu_copy_dcp_size',
+            cfg.get('hicache_dcp_size', cfg.get('g4_dcp_size', 2)),
+        )
+    )
     work_dir = Path(cfg['work_dir'])
 
     if args.plan:
