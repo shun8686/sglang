@@ -47,14 +47,14 @@
 |---|---|---|
 | 投机解码 | 支持；草稿 KV 复制 | F7.1, F7.2 |
 | DP attention | 支持；DCP 组不能跨 attention-TP 组 | F1.3 |
-| HiCache L2 | 支持；只支持 MLA | F7.3, F7.4 |
-| 外部存储 L3 | 支持 mooncake；buffer_only 和 unified 键被拒 | F7.3, F7.5, F7.6 |
+| HiCache L2 | 代码有 MLA 路径，但 NPU 不支持 DCP + HiCache，不纳入本 NPU 灰盒 | F7.3, F7.4 |
+| 外部存储 L3 | 代码有 mooncake 路径，但 DCP + HiCache 在 NPU 不支持，不纳入本 NPU 灰盒 | F7.3, F7.5, F7.6 |
 | PD 分离 | 支持；prefill 不开 DCP、decode 开 DCP 时走重排 | F7.7, F7.8 |
 | DSA | 支持；索引复制 | F7.9 |
 | Kimi-K3.1 | 支持；索引分片 | F7.10–F7.12 |
 | prefill CP | 互斥 | F1.4 |
 
-检查点：G2–G8。
+检查点：G2–G4、G6–G8。
 
 ## 6. 资源与代价
 
@@ -66,11 +66,11 @@
 
 ## 7. 失败与恢复
 
-- 驱逐：请求的 KV 被换出设备池，之后从主机内存换回（F3.8, F8.2）。
+- 驱逐：请求的 KV 被换出设备池，之后从主机内存换回（F3.8, F8.2）；NPU 不支持 DCP + HiCache，不设灰盒检查点。
 - 回收：丢弃在跑请求的 KV，之后重算，重算走 extend（F8.3）。
 - 不变量检查在 DCP 把页大小放大 c 倍时允许 `dcp_physical_page_slack_allowed=True`（F8.9, F8.10）。
 
-检查点：G9、G10。
+检查点：G10。
 
 ## 8. 可观测
 
@@ -79,4 +79,4 @@
 - 指标：队列和使用率（F8.4）、容量（F8.5）、投机接受（F8.6）、换出换回（F8.7, F8.8）。
 - 没有 DCP 专用的 Prometheus 指标（搜索结论，无锚点）。
 
-检查点：公共断言；G2、G9 的路径被走到断言。
+检查点：公共断言；G2、G10 的路径被走到断言。

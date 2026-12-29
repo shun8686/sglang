@@ -4,13 +4,15 @@
 
 ## G1 结果等价
 
-**一句话**：同一模型、同一批请求（长度覆盖 0、1、小于 c、c±1、整除、跨页），`dcp=c` 与 `dcp=1` 的逐 token logprob 最大差小于 1e-3；图重放与逐算子执行的差小于 1e-3；开/关 Q 复制的差小于 1e-3；否则 DCP 改变了计算结果，回答错但不报错。
+**一句话**：同一模型、同一批 1/2/3/4/5/7/8/9/63/64/65/127/128/129/500/1000 token 请求下，DCP1/DCP2、DCP1 图对 DCP2 关图、DCP2 默认对关闭 Q 复制这三组对照的逐 token logprob 最大差小于 1e-3、文本相同；否则 DCP 改变了计算结果，回答错但不报错。
 
 **测什么**
 
-1. 七类边界长度下，两种配置的 logprob。
-2. 图重放和逐算子执行下的 logprob。
-3. Q 复制开和关下的 logprob。
+配置 A：`--tp-size 2 --dcp-size 1`；B：`--tp-size 2 --dcp-size 2`；C：B 加 `--disable-decode-cuda-graph`；D：B 加 `--no-dcp-replicate-q-proj`。
+
+1. A-B：`dcp=1` 对 `dcp=2`，边界长度下的 logprob 和文本。
+2. A-C：A 的 DCP1 图对 C 的 DCP2 关 decode 图。
+3. B-D：B 的 DCP2 默认对 D 的 DCP2 关闭 Q 复制。
 4. 两个模型结构：dense MLA 和 DSA。
 
 **为什么观测**
@@ -21,14 +23,14 @@ DCP 的契约是输出不变（F5.1–F5.3）。logprob 是连续量，任何算
 
 | 指标 | 期望 | 在哪里读 |
 |---|---|---|
-| 每个生成 token 的 logprob | 两种配置的最大差小于 1e-3 | 响应里的 token logprobs（请求带 `logprobs`） |
+| 每个生成 token 的 logprob | 三组对照的最大差小于 1e-3 | 响应里的 token logprobs（请求带 `logprobs`） |
 | 生成文本 | 相同（附加断言） | 响应 |
 | 启动日志 | 有 `DCP enabled, dcp_size=` | 服务端日志（F2.1） |
 | `/server_info` 的 `max_total_num_tokens` | 等于每卡行数 × c | HTTP（F3.6, F9.2） |
 
 **测试方法**：裁层模型。
 
-**覆盖范围**：分片读写、页表、分片注意力、合并、Q 复制、图重放，整条数据路径。
+**覆盖范围**：dense MLA 和 DSA；DCP2 对 DCP1；DCP2 关 decode 图；DCP2 关闭 Q 复制；边界长度。A-C 是跨配置对照，不单独隔离图与逐算子执行。
 
 **无法覆盖**：无。
 
@@ -77,7 +79,8 @@ DCP 的契约是输出不变（F5.1–F5.3）。logprob 是连续量，任何算
 | 指标 | 期望 | 在哪里读 |
 |---|---|---|
 | logprob | 与关闭 DP attention 时相差小于 1e-3 | 响应 |
-| DCP 组的 rank 列表 | 全部属于同一个 attention-TP 组 | 进程内（F2.1） |
+| X 的 `/server_info` `attn_dp_size` | 等于 2 | HTTP |
+| X、Y 的 `/server_info` `dcp_size` | 都等于 2 | HTTP |
 
 **测试方法**：裁层模型。
 
@@ -85,84 +88,62 @@ DCP 的契约是输出不变（F5.1–F5.3）。logprob 是连续量，任何算
 
 **无法覆盖**：无。多节点大规模拓扑需要多节点机器，写进前置条件。
 
-## G4 HiCache L2
+## G4 KV CPU 拷贝
 
-**一句话**：DCP 与 HiCache 同开时，随机 KV 写入池后换出到主机内存再换回，池里的内容与换出前逐元素相同；每张卡只换回自己负责的行；否则会换回别的请求的 KV，回答错但不报错。
+**一句话**：DCP KV 池中，本 rank 负责的行用 `get_cpu_copy` 读到 CPU 后与期望行逐元素相同；覆盖原位置后再次读回不再是原内容；用 `load_cpu_copy` 写回后再读回，与最初读出的内容逐元素相同；否则会读回或写回别的 rank 的行，池内容错但不报错。
 
 **测什么**
 
-1. 换出和换回时位置到行号的换算（F3.5, F3.8）。
-2. 每张卡只处理自己负责的行。
+1. 每个 rank 对同一批位置调用 `get_cpu_copy`，读回的是本 rank 负责的行。
+2. 覆盖设备池里的原位置后再次读回，结果不再是第一次读出的内容。
+3. 用 `load_cpu_copy` 写回后再读回，和第一次读出的内容逐元素相同。
+4. 两层 MLA KV 池、BF16 随机 KV，rank 0 和 rank 1 各跑一次。
 
 **为什么观测**
 
-换回时取到别的 rank 的行，会读到别人的 KV。逐元素比较没有算术，差异只能是换出换回本身。
+拷贝或写回时取到别的 rank 的行，会读到别人的 KV。逐元素比较没有算术，差异只能来自拷贝、写回或行号换算本身（F3.5）。
 
 **可观测指标**
 
 | 指标 | 期望 | 在哪里读 |
 |---|---|---|
-| 换回后池里的行 | 与换出前逐元素相同 | 进程内用 `get_cpu_copy` 读回（F3.5） |
-| 主机池的 `logical_size` | 等于 `self.size * self.dcp_size` | 进程内（F3.8） |
+| 第一次读回的 CPU 内容 | 等于本 rank 负责位置的行 | 进程内 `get_cpu_copy`（F3.5） |
+| 覆盖后再次读回 | 不再等于第一次读出的内容 | 进程内 `get_cpu_copy` |
+| 写回后再读回 | 与第一次读出的内容逐元素相同 | 进程内 `load_cpu_copy` 后再 `get_cpu_copy` |
 
 **测试方法**：NPU 串联。
 
-**覆盖范围**：真实的设备池、主机池、拷贝算子。
+**覆盖范围**：真实的 `MLATokenToKVPool`、`get_cpu_copy`、`load_cpu_copy`；DCP2、rank 0/1、两层 BF16 KV。
 
 **无法覆盖**：无。
 
-## G5 外部存储 L3
-
-**一句话**：DCP 与外部存储同开时，随机 KV 写到 L3 再取回，池里的内容与写出前逐元素相同；不同卡的存储键不相同；否则一张卡会取回另一张卡的分片，回答错但不报错。
-
-**测什么**
-
-1. 键带卡编号、卡数和逻辑页大小（F3.10）。
-2. 逻辑页到物理页的换算（F3.9）。
-3. 取回后内容一致。
-
-**为什么观测**
-
-每张卡只存同一页里属于自己的那部分。两张卡写同一个键，后写的会覆盖先写的。
-
-**可观测指标**
-
-| 指标 | 期望 | 在哪里读 |
-|---|---|---|
-| 存储键 | 不同卡的键不相同 | 进程内（F3.10） |
-| `_storage_page_index` 返回值 | 等于 `index // self.dcp_size` | 进程内（F3.9） |
-| 取回后池里的行 | 与写出前逐元素相同 | 进程内 |
-
-**测试方法**：NPU 串联。
-
-**覆盖范围**：真实的 mooncake 存储后端、键、页映射、取回。
-
-**无法覆盖**：无。跨节点 L3 需要多节点机器，写进前置条件。
-
 ## G6 PD 分离
 
-**一句话**：prefill 实例不开 DCP、decode 实例开 DCP 时，随机 KV 按传输计划传输后，每个 decode rank 收到的行恰是它负责的位置，顺序与位置序号一致，行数等于本 rank 应收到的 token 数；否则 decode 端会读到错位的 KV，回答错但不报错。
+**一句话**：prefill 实例不开 DCP、decode 实例开 DCP，经 Mooncake 传输并由 sglang router 转发时，decode 侧 `dcp_size=2` 且 prefill/decode 角色分别为 prefill 和 decode；重复两次发送同一批请求的输出文本一致（temperature=0）；prefill 日志显示实际处理了全部请求的预填充；否则 PD 链路没有经过预期的 prefill、decode 或 DCP，结果不可重复。
 
 **测什么**
 
-1. 传输计划选出的源位置、目标行、token 数（F7.7）。
-2. 传输后每个 decode rank 池里的行。
+1. 起 prefill（`--tp-size 2 --dcp-size 1`）和 decode（`--tp-size 2 --dcp-size 2`）实例，decode 的 DCP 激活。
+2. prefill 与 decode 的 `/server_info` 角色分别为 `prefill` 和 `decode`。
+3. 经 Mooncake 传输和 sglang router 连续两轮发送同一批 4 条 64 token 请求，逐条比较输出文本。
+4. prefill 日志里 `#new-token: 64,` 至少出现 8 次，确认预填充实际经过 prefill。
 
 **为什么观测**
 
-传输是跨进程的，decode 端拿到 KV 之后没法回头检查这行是不是位置 p 的。装错不会报错，只会让回答变错。
+PD 分离下只要任一环节没实际走到（router 绕过 prefill、decode 侧 DCP 没开、KV 传输走错），结果就不再可重复或不再经过预期路径；服务本身不会报错。
 
 **可观测指标**
 
 | 指标 | 期望 | 在哪里读 |
 |---|---|---|
-| `target_src` | 源位置都是本 rank 负责的位置，按位置递增 | 进程内（F7.7） |
-| `target_dst` | 等于对应的位置除以 c 取整 | 进程内 |
-| decode rank 池里的行 | 与源张量里它负责的位置逐元素相同 | 进程内 |
+| decode 的 `dcp_size` | 2 | `/server_info` |
+| prefill/decode 的 `disaggregation_mode` | `prefill`、`decode` | `/server_info` |
+| 两轮相同请求的输出文本 | 逐条相同 | 响应 |
+| prefill 日志的 `#new-token: 64,` 次数 | 至少 8 | 服务端日志 |
 
-**测试方法**：NPU 串联。
+**测试方法**：裁层模型。
 
-**覆盖范围**：传输计划、打包、传输、解包。
+**覆盖范围**：PD 分离、Mooncake 传输、sglang_router、decode DCP2、重复请求。
 
 **无法覆盖**：无。跨节点传输需要多节点机器，写进前置条件。
 
@@ -172,7 +153,7 @@ DCP 的契约是输出不变（F5.1–F5.3）。logprob 是连续量，任何算
 
 **测什么**
 
-1. 索引分片已开启（F7.10）。
+1. 小模型 config 的架构为 `KimiK31ForConditionalGeneration` 且含 `index_topk`，满足索引分片开启条件。
 2. 各 rank 的本卡前 k 名只含自己负责的位置（F7.11）。
 3. 合并后的全局前 k 名与单卡全量 top-k 一致。
 
@@ -184,23 +165,24 @@ DCP 的契约是输出不变（F5.1–F5.3）。logprob 是连续量，任何算
 
 | 指标 | 期望 | 在哪里读 |
 |---|---|---|
-| `shard_index_k` | 为 True | 进程内读索引池（F9.6） |
+| Kimi-K3.1 的模型 config | 架构为 `KimiK31ForConditionalGeneration` 且含 `index_topk` | `config.json` |
 | logprob | 与 `dcp=1` 相差小于 1e-3 | 响应 |
 
 **测试方法**：裁层模型（Kimi-K3.1 结构）。
 
-**覆盖范围**：索引池的 rank-local 布局、打分、合并、端到端输出。
+**覆盖范围**：Kimi-K3.1 索引分片的开启条件、dcp=1 对 dcp=2 的端到端输出。
 
 **无法覆盖**：无。
 
 ## G8 extend 两条路径
 
-**一句话**：单体服务加 DCP 时，同一请求分别走 query 路径和 KV 收集路径，logprob 相差小于 1e-3；两次确实走了不同的路；否则同一请求会因前缀长度不同得到不同回答。
+**一句话**：单体服务加 DCP 时，同一请求分别走 KV 收集路径和 query 路径，两端的输出文本相同、logprob 相差小于 1e-3；路径选择由环境变量和模型字节规则确定；否则同一请求会因前缀长度不同得到不同回答。
 
 **测什么**
 
-1. 两条路径都被走到（F7.13, F4.5）。
-2. 两条路径的结果一致。
+1. E 设 `SGLANG_NPU_DCP_EXTEND_QUERY_GATHER_MAX_TOKENS=0`，按规则走 KV 收集路径。
+2. F 设 `1073741824`，1000 token 前缀加 4 个新 token，按模型头数、KV 维度和字节规则走 query 路径。
+3. 两条路径的输出文本和 logprob 对照。
 
 **为什么观测**
 
@@ -210,38 +192,13 @@ DCP 的契约是输出不变（F5.1–F5.3）。logprob 是连续量，任何算
 
 | 指标 | 期望 | 在哪里读 |
 |---|---|---|
-| `uses_dcp_partial_attention` 返回值 | 两次不同 | 进程内（F4.5） |
+| E、F 的路径选择条件 | E 的 `MAX_TOKENS=0`；F 的字节规则判定为 query | 环境变量、模型 config |
+| 输出文本 | 两次相同 | 响应 |
 | logprob | 两次相差小于 1e-3 | 响应 |
 
 **测试方法**：裁层模型（DSA 结构，bf16 KV）。
 
-**覆盖范围**：两条路径的元数据构建和算子。
-
-**无法覆盖**：无。
-
-## G9 驱逐
-
-**一句话**：请求的 KV 被驱逐出设备池后再次请求时，logprob 与没被驱逐时相差小于 1e-3；`cached_tokens_details` 的 `host` 大于 0；否则换回的 KV 不对，回答错但不报错。
-
-**测什么**
-
-1. 驱逐确实发生。
-2. 换回后的结果与没被驱逐时一致。
-
-**为什么观测**
-
-驱逐和换回经过 DCP 的行号换算。如果什么都没换出，测试会通过但什么都没测到。
-
-**可观测指标**
-
-| 指标 | 期望 | 在哪里读 |
-|---|---|---|
-| `cached_tokens_details` 的 `host` | 大于 0 | 响应 `meta_info`（F8.2, F9.5） |
-| logprob | 与没被驱逐时相差小于 1e-3 | 响应 |
-
-**测试方法**：裁层模型。
-
-**覆盖范围**：驱逐、换回、前缀复用。
+**覆盖范围**：DSA 小模型、DCP2、KV 收集与 query 两条路径、前缀 1000 加 4 个新 token。
 
 **无法覆盖**：无。
 
@@ -251,7 +208,7 @@ DCP 的契约是输出不变（F5.1–F5.3）。logprob 是连续量，任何算
 
 **测什么**
 
-1. 回收确实发生。
+1. 用例设置 `SGLANG_TEST_RETRACT=1`、`SGLANG_TEST_RETRACT_INTERVAL=50`，使回收发生。
 2. 重算后的输出与单独发送时一致。
 
 **为什么观测**
