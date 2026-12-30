@@ -178,16 +178,13 @@ class FlowHarness:
         self.generator = torch.Generator().manual_seed(seed)
 
         self.pool = ReqToTokenPool(num_requests, context, self.device, False)
+        # Deterministic initial allocation order 1..N while still using the
+        # real alloc_rows/free_rows hook (LIFO reuse of freed rows).
+        self.pool.free_slots = list(range(num_requests, 0, -1))
         self.mapping_by_req = {}
         self.mapping_perm_by_req = {}
         self.index_tables = {}
         for req_id in range(1, num_requests + 1):
-            page_perm = torch.randperm(self.pages, generator=torch.Generator().manual_seed(seed + req_id))
-            self.mapping_perm_by_req[req_id] = page_perm.long()
-            self.mapping_by_req[req_id] = self._build_mapping(req_id, page_perm)
-            self.pool.req_to_token[req_id, :context] = self.mapping_by_req[req_id].to(
-                self.device
-            )
             index_perm = torch.randperm(
                 self.pages, generator=torch.Generator().manual_seed(seed + 100 + req_id)
             ).to(torch.int32)
@@ -276,8 +273,23 @@ class FlowHarness:
         ).reshape(-1)
         return mapping
 
-    def admit(self, req_id: int, *, contiguous: bool = False):
+    def allocate(self, *, contiguous: bool = False) -> int:
+        rows = self.pool.alloc_rows(1)
+        assert rows is not None and len(rows) == 1
+        req_id = int(rows[0])
         assert req_id not in self.active
+        # Production callback registered in FusedSparseKVCacheManager.__init__
+        # must have cleared the resident row/slot map/last_prefix on alloc.
+        torch.npu.synchronize()
+        assert self.manager.resident_pool.last_prefix[req_id].cpu().item() == -1
+        assert (
+            self.manager.resident_pool.short_resident_end[:, req_id].cpu() == -1
+        ).all()
+        for layer_id in range(self.layers):
+            assert (
+                self.manager.resident_pool.device_slot_map[layer_id][req_id].cpu()
+                < 0
+            ).all()
         if contiguous:
             page_perm = torch.arange(self.pages, dtype=torch.long)
         else:
@@ -291,16 +303,15 @@ class FlowHarness:
             self.written[layer_id][base : base + self.context] = False
             self.expected_packed[layer_id][base : base + self.context] = 0
             self.expected_payload[layer_id][base : base + self.context] = 0
-        self.manager.resident_pool.reset_rows([req_id])
-        torch.npu.synchronize()
-        assert self.manager.resident_pool.last_prefix[req_id].cpu().item() == -1
         self.seq_len[req_id] = 0
         self.active.add(req_id)
+        return req_id
 
     def release(self, req_id: int):
-        self.manager.resident_pool.reset_rows([req_id])
-        torch.npu.synchronize()
-        assert self.manager.resident_pool.last_prefix[req_id].cpu().item() == -1
+        assert req_id in self.active
+        # Production frees the request row without clearing resident state;
+        # cleanup is triggered by on_alloc_rows when the row is next allocated.
+        self.pool.free_rows([req_id])
         self.seq_len[req_id] = 0
         self.active.discard(req_id)
 
@@ -377,7 +388,7 @@ class FlowHarness:
             assert (err / target_latent.norm().clamp_min(1e-6)).item() < 0.1
             assert (payload[row, 512:] - target_rope).abs().max().item() == 0.0
 
-    def prefill(self, req_ids, prefixes, extends, *, layer_kv=None):
+    def prefill(self, req_ids, prefixes, extends, *, layer_kv=None, topk_indices=None):
         for req_id, prefix in zip(req_ids, prefixes):
             assert req_id in self.active
             assert self.seq_len[req_id] == prefix
@@ -406,7 +417,11 @@ class FlowHarness:
             device=self.device,
         )
         batch_obj.npu_dsa_token_shard_plan = None
-        topk = _sliding_window_topk(prefixes, extends, self.device)
+        if topk_indices is None:
+            topk = _sliding_window_topk(prefixes, extends, self.device)
+        else:
+            topk = topk_indices.to(self.device)
+            assert topk.shape == (total_tokens, FP8_TOPK)
         metadata = SimpleNamespace(
             actual_seq_lengths_q=None,
             actual_seq_lengths_kv=None,
@@ -811,9 +826,10 @@ class FlowHarness:
                 {
                     "plan": plan,
                     "out": out,
-                    "states": states,
-                    "caches": caches,
-                    "misses": misses,
+                    "source_ids": plan.source_ids[:batch].cpu().clone(),
+                    "states": list(states),
+                    "caches": list(caches),
+                    "misses": list(misses),
                 }
             )
 
@@ -865,7 +881,7 @@ def test_a5_b01_short_request_threshold_and_continuous_decode():
                 0,
                 {1: {"high": cfg["high"], "alt": cfg["alt"], "poison": cfg["poison"]}},
             )
-            h.admit(1)
+            assert h.allocate() == 1
             h.prefill([1], [0], [cfg["prefill_len"]])
             for state, miss, cache in (
                 (-3, 0, 0),
@@ -880,7 +896,11 @@ def test_a5_b01_short_request_threshold_and_continuous_decode():
                 )
             assert h.seq_len[1] == capacity + 17
             h.release(1)
+            reused = h.allocate()
+            assert reused == 1
             assert h.resident_sources(0, 1) == set()
+            assert h.manager.resident_pool.last_prefix[1].cpu().item() == -1
+            h.release(reused)
         finally:
             h.close()
 
@@ -910,9 +930,35 @@ def test_a5_b02_chunked_prefill_then_sparse_decode():
                 }
             },
         )
-        h.admit(1)
-        for prefix, extend in ((0, 2048), (2048, 2048), (4096, 129)):
-            h.prefill([1], [prefix], [extend])
+        assert h.allocate() == 1
+
+        def head_tail_topk(prefix, extend, head, tail):
+            assert head + tail == FP8_TOPK
+            rows = []
+            for offset in range(extend):
+                pos = prefix + offset
+                ids = torch.cat(
+                    (
+                        torch.arange(head, dtype=torch.int32),
+                        torch.arange(pos - tail + 1, pos + 1, dtype=torch.int32),
+                    )
+                )
+                assert ids.numel() == FP8_TOPK and int(ids.max()) <= pos
+                rows.append(ids)
+            return torch.stack(rows).to(h.device)
+
+        # Chunk 1: ordinary prefill.  Chunk 2/3: non-contiguous sparse
+        # prefill mixing historical head and recent tail pages; chunk 2 also
+        # poisons KV rows that a sliding-window implementation would attend.
+        h.prefill([1], [0], [2048])
+        chunk2_kv = torch.randn(2048, 1, 576, generator=h.generator).to(
+            device=h.device, dtype=torch.bfloat16
+        )
+        chunk2_kv[:641, :, :512] = chunk2_kv[:641, :, :512] + 3.0
+        topk2 = head_tail_topk(2048, 2048, 1024, 1024)
+        h.prefill([1], [2048], [2048], layer_kv=[chunk2_kv], topk_indices=topk2)
+        topk3 = head_tail_topk(4096, 129, 512, 1536)
+        h.prefill([1], [4096], [129], topk_indices=topk3)
         assert h.seq_len[1] == 4225
         h.decode(
             [1],
@@ -925,7 +971,11 @@ def test_a5_b02_chunked_prefill_then_sparse_decode():
             )
         assert h.seq_len[1] == 4257
         h.release(1)
+        reused = h.allocate()
+        assert reused == 1
         assert h.resident_sources(0, 1) == set()
+        assert h.manager.resident_pool.last_prefix[1].cpu().item() == -1
+        h.release(reused)
     finally:
         h.close()
 
@@ -957,8 +1007,8 @@ def test_a5_b03_multi_request_dynamic_lifecycle():
             "poison": list(range(2048, context)),
         }
         h.configure_index(0, {1: short_pattern, 2: long_pattern})
-        h.admit(1)
-        h.admit(2)
+        assert h.allocate() == 1
+        assert h.allocate() == 2
         # T1: A prefill 128, B prefill 4225
         h.prefill([1], [0], [128])
         h.prefill([2], [0], [4225])
@@ -972,13 +1022,15 @@ def test_a5_b03_multi_request_dynamic_lifecycle():
         )
         # T3: release A, B survives and decodes warm
         h.release(1)
-        assert h.resident_sources(0, 1) == set()
         h.decode(
             [2],
             expect=[{"state": -1, "miss": 1, "cache": capacity}],
         )
-        # T4: C reuses slot 1 and prefills 2047
-        h.admit(1)
+        # T4: C reuses slot 1 via real alloc/free callback and prefills 2047
+        c_req = h.allocate()
+        assert c_req == 1
+        assert h.resident_sources(0, 1) == set()
+        assert h.manager.resident_pool.last_prefix[1].cpu().item() == -1
         h.prefill([1], [0], [2047])
         h.configure_index(0, {1: c_pattern, 2: long_pattern})
         # T5: reordered batch [B, C], both active with different states
@@ -989,25 +1041,34 @@ def test_a5_b03_multi_request_dynamic_lifecycle():
                 {"state": -2, "miss": capacity, "cache": capacity},
             ],
         )
-        # T6: release B, C warm decode
+        # T6: release B; real re-allocation must clear slot 2
         h.release(2)
+        b_reuse = h.allocate()
+        assert b_reuse == 2
         assert h.resident_sources(0, 2) == set()
+        assert h.manager.resident_pool.last_prefix[2].cpu().item() == -1
+        h.release(b_reuse)
         h.decode(
             [1],
             expect=[{"state": -1, "miss": 1, "cache": capacity}],
         )
-        # T7: release C
+        # T7: release C; real re-allocation must clear slot 1
         h.release(1)
+        c_reuse = h.allocate()
+        assert c_reuse == 1
         assert h.resident_sources(0, 1) == set()
+        assert h.manager.resident_pool.last_prefix[1].cpu().item() == -1
+        h.release(c_reuse)
     finally:
         h.close()
 
 
 def test_a5_b04_multilayer_independent_lim():
-    """A5-B04: two layers with independent index keys/scales/queries/TopK."""
+    """A5-B04: two layers with distinct, mostly-disjoint TopK sets."""
     _require_arch35()
     torch.npu.set_device(0)
-    capacity, context = 2048, 2176
+    capacity, context = 2048, 4352
+    prefill_len = 4224
     h = FlowHarness(
         layers=2,
         heads=8,
@@ -1018,28 +1079,30 @@ def test_a5_b04_multilayer_independent_lim():
         seed=7400,
     )
     try:
+        # Layer 0 selects the historical first half; layer 1 selects the
+        # historical second half; both include newly decoded poison tokens.
         layer0_pattern = {
-            "high": list(range(1, 2049)),
-            "alt": [0],
-            "poison": list(range(2049, context)),
-        }
-        layer1_pattern = {
             "high": list(range(2048)),
             "alt": [],
-            "poison": list(range(2048, context)),
+            "poison": list(range(prefill_len, context)),
+        }
+        layer1_pattern = {
+            "high": list(range(2049, 4097)),
+            "alt": [],
+            "poison": list(range(prefill_len, context)),
         }
         h.configure_index(0, {1: layer0_pattern}, variant=0)
         h.configure_index(1, {1: layer1_pattern}, variant=1)
-        h.admit(1)
-        # Real two-layer prefill
+        assert h.allocate() == 1
         prefill_kv = [
-            torch.randn(2048, 1, 576, generator=h.generator).to(
+            torch.randn(prefill_len, 1, 576, generator=h.generator).to(
                 device=h.device, dtype=torch.bfloat16
             )
             for _ in range(2)
         ]
-        h.prefill([1], [0], [2048], layer_kv=prefill_kv)
-        # Four continuous decode steps with per-layer KV
+        h.prefill([1], [0], [prefill_len], layer_kv=prefill_kv)
+        seen_layer0_high: set[int] = set()
+        seen_layer1_high: set[int] = set()
         for step in range(4):
             layer_kv = [
                 torch.randn(1, 1, 576, generator=h.generator).to(
@@ -1052,293 +1115,505 @@ def test_a5_b04_multilayer_independent_lim():
                 if step == 0
                 else {"state": -1, "miss": 1, "cache": capacity}
             )
-            h.decode([1], expect=[expect, expect], layer_kv=layer_kv)
+            results = h.decode([1], expect=[expect, expect], layer_kv=layer_kv)
+            ids0 = set(
+                results[0]["source_ids"][0][
+                    results[0]["source_ids"][0] >= 0
+                ].tolist()
+            )
+            ids1 = set(
+                results[1]["source_ids"][0][
+                    results[1]["source_ids"][0] >= 0
+                ].tolist()
+            )
+            assert len(ids0) == FP8_TOPK and len(ids1) == FP8_TOPK
+            overlap = len(ids0 & ids1)
+            assert overlap < FP8_TOPK // 4, (
+                f"step {step}: layer TopK overlap too high: {overlap}"
+            )
+            # Historical key sets must stay in their own halves.
+            poisons = {prefill_len + s for s in range(step + 1)}
+            assert ids0 - poisons <= set(range(2048))
+            assert ids1 - poisons <= set(range(2049, 4097))
+            seen_layer0_high |= ids0
+            seen_layer1_high |= ids1
+        assert len(seen_layer0_high & seen_layer1_high) < FP8_TOPK // 4
         h.release(1)
+        reused = h.allocate()
+        assert reused == 1
         assert h.resident_sources(0, 1) == set()
         assert h.resident_sources(1, 1) == set()
+        assert h.manager.resident_pool.last_prefix[1].cpu().item() == -1
+        h.release(reused)
     finally:
         h.close()
 
 
 def test_a5_b05_prefill_then_dynamic_graph_replay():
-    """A5-B05: real prefill -> NPUGraph capture -> dynamic replays/release/reuse."""
+    """A5-B05: real prefill -> dynamic eager/graph replays with query/scale changes."""
     _require_arch35()
     torch.npu.set_device(0)
-    torch.manual_seed(7500)
     capacity, context = 2048, 4352
-    h = FlowHarness(
-        layers=1,
-        heads=8,
-        capacity=capacity,
-        context=context,
-        num_requests=2,
-        prefill_workspace_tokens=context,
-        seed=7501,
-    )
-    try:
-        pattern1 = {
-            "high": list(range(1, 2049)),
-            "alt": [0],
-            "poison": list(range(2049, context)),
-        }
-        h.configure_index(0, {1: pattern1})
-        h.admit(1)
-        h.prefill([1], [0], [2048])
+    prefill_len = 2048
 
-        req_ids = torch.zeros(2, dtype=torch.int32, device=h.device)
-        seq_lens_t = torch.zeros(2, dtype=torch.int32, device=h.device)
-        positions_t = torch.zeros(2, dtype=torch.int64, device=h.device)
-        out_loc_t = torch.zeros(2, dtype=torch.int64, device=h.device)
-        block_table = torch.zeros(
-            (2, h.pages), dtype=torch.int32, device=h.device
+    def run_trajectory(use_graph: bool):
+        torch.manual_seed(7500)
+        h = FlowHarness(
+            layers=1,
+            heads=8,
+            capacity=capacity,
+            context=context,
+            num_requests=2,
+            prefill_workspace_tokens=context,
+            seed=7501,
         )
-        inputs = SimpleNamespace(
-            batch_size=2,
-            forward_mode=ForwardMode.DECODE,
-            req_pool_indices=req_ids,
-            seq_lens=seq_lens_t,
-            seq_lens_cpu=torch.zeros(2, dtype=torch.int32),
-            positions=positions_t,
-            out_cache_loc=out_loc_t,
-            spec_info=None,
-        )
-        attn_q = torch.randn(
-            2, h.heads, 512, generator=h.generator
-        ).to(device=h.device, dtype=torch.bfloat16)
-        attn_rope = torch.randn(
-            2, h.heads, 64, generator=h.generator
-        ).to(device=h.device, dtype=torch.bfloat16)
-        fresh = torch.zeros(
-            (2, 1, 576), dtype=torch.bfloat16, device=h.device
-        )
-        metadata = SimpleNamespace(
-            sparse_kv_lim_plan=None, sparse_kv_offload_rows=None
-        )
-        h.backend.forward_metadata = metadata
-        cfg = h.index_configs[0]
+        try:
+            pattern = {
+                "high": list(range(1, 2049)),
+                "alt": [0],
+                "poison": list(range(2049, context)),
+            }
+            h.configure_index(0, {1: pattern})
+            assert h.allocate() == 1
+            prefill_kv = torch.randn(
+                prefill_len,
+                1,
+                576,
+                generator=torch.Generator().manual_seed(7520),
+            ).to(device=h.device, dtype=torch.bfloat16)
+            h.prefill([1], [0], [prefill_len], layer_kv=[prefill_kv])
+            cfg = h.index_configs[0]
+            traj_gen = torch.Generator().manual_seed(7540)
 
-        def run():
-            plan = h.manager.lim_adapter.select(
-                query=cfg["query"],
-                weights=cfg["weights"],
-                key=cfg["key"],
-                block_table=block_table,
-                forward_batch=inputs,
-                slot_pool=h.manager.resident_pool.device_slot_map[0],
-                reuse_metadata=False,
-                query_scale=cfg["query_scale"],
-                key_scale=cfg["key_scale"],
+            req_ids = torch.zeros(2, dtype=torch.int32, device=h.device)
+            seq_lens_t = torch.zeros(2, dtype=torch.int32, device=h.device)
+            positions_t = torch.zeros(2, dtype=torch.int64, device=h.device)
+            out_loc_t = torch.zeros(2, dtype=torch.int64, device=h.device)
+            block_table = torch.zeros(
+                (2, h.pages), dtype=torch.int32, device=h.device
             )
-            h.manager.prepare_copy_sfa_plan(plan)
-            metadata.sparse_kv_lim_plan = plan
-            out = forward_fused_sparse_kv_offload(
-                h.backend,
-                attn_q,
-                fresh[..., :512].contiguous(),
-                None,
-                h.layers_meta[0],
-                inputs,
-                q_rope=attn_rope,
-                k_rope=fresh[..., 512:].contiguous(),
-                topk_indices=plan.source_ids,
-            ).clone()
-            return plan, out
+            inputs = SimpleNamespace(
+                batch_size=2,
+                forward_mode=ForwardMode.DECODE,
+                req_pool_indices=req_ids,
+                seq_lens=seq_lens_t,
+                seq_lens_cpu=torch.zeros(2, dtype=torch.int32),
+                positions=positions_t,
+                out_cache_loc=out_loc_t,
+                spec_info=None,
+            )
+            attn_q = torch.randn(
+                2, h.heads, 512, generator=torch.Generator().manual_seed(7530)
+            ).to(device=h.device, dtype=torch.bfloat16)
+            attn_rope = torch.randn(
+                2, h.heads, 64, generator=torch.Generator().manual_seed(7531)
+            ).to(device=h.device, dtype=torch.bfloat16)
+            fresh = torch.zeros((2, 1, 576), dtype=torch.bfloat16, device=h.device)
+            metadata = SimpleNamespace(
+                sparse_kv_lim_plan=None, sparse_kv_offload_rows=None
+            )
 
-        def set_inputs(entries):
-            for row, entry in enumerate(entries):
-                if entry is None:
-                    req_ids[row] = 0
-                    seq_lens_t[row] = 0
-                    positions_t[row] = 0
-                    out_loc_t[row] = -1
-                    block_table[row].copy_(cfg["table_cpu"][0].to(h.device))
-                else:
-                    req_id, pos = entry
-                    req_ids[row] = req_id
-                    seq_lens_t[row] = pos + 1
-                    positions_t[row] = pos
-                    out_loc_t[row] = int(h.mapping_by_req[req_id][pos].item())
-                    block_table[row].copy_(
-                        cfg["table_cpu"][req_id - 1].to(h.device)
-                    )
-
-        def randomize_fresh(entries):
-            for row, entry in enumerate(entries):
-                if entry is None:
-                    fresh[row].zero_()
-                else:
-                    values = torch.randn(
-                        1, 1, 576, generator=h.generator
-                    ).to(device=h.device, dtype=torch.bfloat16)
-                    fresh[row].copy_(values[0])
-
-        def check_replay(plan, out, entries, resident_before, expected_states):
-            torch.npu.synchronize()
-            out_actual = out.cpu().float().reshape(2, h.heads, 512)
-            states = h.manager.lim_adapter._pre_states[:2].cpu().tolist()
-            caches = h.manager.lim_adapter._pre_cache_sizes[:2].cpu().tolist()
-            misses = plan.miss_counts[:2].cpu().tolist()
-            for row, entry in enumerate(entries):
-                if entry is None:
-                    continue
-                req_id, pos = entry
-                mapping = h.mapping_by_req[req_id]
-                phys = int(mapping[pos].item())
-                fvals = fresh[row : row + 1]
-                packed_cpu = _pack_fp8_rows(
-                    fvals[..., :512].contiguous(),
-                    fvals[..., 512:].contiguous(),
-                ).cpu()
-                host = h.manager.host_kv_buffer[0].view(-1, PACKED_ROW_BYTES).cpu()
-                torch.testing.assert_close(
-                    host[phys], packed_cpu[0], rtol=0, atol=0
+            def run():
+                h.backend.forward_metadata = metadata
+                plan = h.manager.lim_adapter.select(
+                    query=cfg["query"],
+                    weights=cfg["weights"],
+                    key=cfg["key"],
+                    block_table=block_table,
+                    forward_batch=inputs,
+                    slot_pool=h.manager.resident_pool.device_slot_map[0],
+                    reuse_metadata=False,
+                    query_scale=cfg["query_scale"],
+                    key_scale=cfg["key_scale"],
                 )
-                h.expected_packed[0][phys] = packed_cpu[0]
-                h.expected_payload[0][phys] = _dequantize_packed_rows(packed_cpu)[0]
-                h.written[0][phys] = True
-            for row, entry in enumerate(entries):
-                active = entry is not None
-                assert bool(plan.valid_rows[row].cpu()) == active
-                if not active:
-                    assert not bool(plan.sparse_rows[row].cpu())
-                    assert torch.count_nonzero(out_actual[row]) == 0
-                    continue
-                req_id, pos = entry
-                new_len = pos + 1
-                mapping = h.mapping_by_req[req_id]
-                state = states[row]
-                assert state == expected_states[row]
-                full_visible = new_len < capacity and new_len <= 2048
-                cached_cfg = h.index_configs[0]
-                if not full_visible:
-                    scores = _fp8_paged_scores(
-                        cached_cfg["query"][row][None],
-                        cached_cfg["query_scale"][row][None],
-                        cached_cfg["weights"][row][None],
-                        cached_cfg["key"],
-                        cached_cfg["key_scale"],
-                        block_table,
-                        row=row,
-                        length=new_len,
-                    )
-                    assert_lim_topk_matches_scores(
-                        plan.source_ids[row][None], scores
-                    )
-                if state == -3:
-                    assert caches[row] == 0
-                    assert misses[row] == 0
-                    ids = torch.arange(new_len, dtype=torch.long)
-                else:
-                    assert caches[row] == capacity
-                    mask = plan.source_ids[row].cpu().long() >= 0
-                    srcs = plan.source_ids[row].cpu().long()[mask]
-                    selected = set(srcs.tolist())
-                    if state == -2:
-                        assert misses[row] == capacity
+                h.manager.prepare_copy_sfa_plan(plan)
+                metadata.sparse_kv_lim_plan = plan
+                out = forward_fused_sparse_kv_offload(
+                    h.backend,
+                    attn_q,
+                    fresh[..., :512].contiguous(),
+                    None,
+                    h.layers_meta[0],
+                    inputs,
+                    q_rope=attn_rope,
+                    k_rope=fresh[..., 512:].contiguous(),
+                    topk_indices=plan.source_ids,
+                ).clone()
+                return plan, out
+
+            def set_inputs(entries):
+                for row, entry in enumerate(entries):
+                    if entry is None:
+                        req_ids[row] = 0
+                        seq_lens_t[row] = 0
+                        positions_t[row] = 0
+                        out_loc_t[row] = -1
+                        block_table[row].copy_(cfg["table_cpu"][0].to(h.device))
                     else:
-                        assert misses[row] == len(
-                            selected - resident_before.get(req_id, set())
+                        req_id, pos = entry
+                        req_ids[row] = req_id
+                        seq_lens_t[row] = pos + 1
+                        positions_t[row] = pos
+                        out_loc_t[row] = int(
+                            h.mapping_by_req[req_id][pos].item()
                         )
-                    resident = h.manager.resident_pool.device_k_buffer[0].view(
+                        block_table[row].copy_(
+                            cfg["table_cpu"][req_id - 1].to(h.device)
+                        )
+
+            def set_fresh(entries, generator):
+                for row, entry in enumerate(entries):
+                    if entry is None:
+                        fresh[row].zero_()
+                    else:
+                        values = torch.randn(
+                            1, 1, 576, generator=generator
+                        ).to(device=h.device, dtype=torch.bfloat16)
+                        fresh[row].copy_(values[0])
+
+            def check_step(
+                plan,
+                out,
+                entries,
+                resident_before,
+                expected_states,
+                tag,
+                old_attn_q=None,
+            ):
+                torch.npu.synchronize()
+                out_actual = out.cpu().float().reshape(2, h.heads, 512)
+                states = h.manager.lim_adapter._pre_states[:2].cpu().tolist()
+                caches = (
+                    h.manager.lim_adapter._pre_cache_sizes[:2].cpu().tolist()
+                )
+                misses = plan.miss_counts[:2].cpu().tolist()
+                for row, entry in enumerate(entries):
+                    if entry is None:
+                        continue
+                    req_id, pos = entry
+                    mapping = h.mapping_by_req[req_id]
+                    phys = int(mapping[pos].item())
+                    fvals = fresh[row : row + 1]
+                    packed_cpu = _pack_fp8_rows(
+                        fvals[..., :512].contiguous(),
+                        fvals[..., 512:].contiguous(),
+                    ).cpu()
+                    host = h.manager.host_kv_buffer[0].view(
                         -1, PACKED_ROW_BYTES
+                    ).cpu()
+                    torch.testing.assert_close(
+                        host[phys], packed_cpu[0], rtol=0, atol=0
                     )
-                    resident_row = int(plan.resident_safe_slots[row].cpu())
-                    if misses[row] > 0:
-                        msrc = plan.miss_sources[row, : misses[row]].cpu().long()
-                        mslot = plan.miss_slots[row, : misses[row]].cpu().long()
-                        phys_m = mapping[msrc]
-                        assert h.written[0][phys_m].all()
+                    h.expected_packed[0][phys] = packed_cpu[0]
+                    h.expected_payload[0][phys] = _dequantize_packed_rows(
+                        packed_cpu
+                    )[0]
+                    h.written[0][phys] = True
+                for row, entry in enumerate(entries):
+                    active = entry is not None
+                    assert bool(plan.valid_rows[row].cpu()) == active
+                    if not active:
+                        assert not bool(plan.sparse_rows[row].cpu())
+                        assert torch.count_nonzero(out_actual[row]) == 0
+                        continue
+                    req_id, pos = entry
+                    new_len = pos + 1
+                    mapping = h.mapping_by_req[req_id]
+                    state = states[row]
+                    assert state == expected_states[row]
+                    full_visible = new_len < capacity and new_len <= 2048
+                    if not full_visible:
+                        scores = _fp8_paged_scores(
+                            cfg["query"][row][None],
+                            cfg["query_scale"][row][None],
+                            cfg["weights"][row][None],
+                            cfg["key"],
+                            cfg["key_scale"],
+                            block_table,
+                            row=row,
+                            length=new_len,
+                        )
+                        assert_lim_topk_matches_scores(
+                            plan.source_ids[row][None], scores
+                        )
+                    if state == -3:
+                        assert caches[row] == 0
+                        assert misses[row] == 0
+                        ids = torch.arange(new_len, dtype=torch.long)
+                    else:
+                        assert caches[row] == capacity
+                        mask = plan.source_ids[row].cpu().long() >= 0
+                        srcs = plan.source_ids[row].cpu().long()[mask]
+                        selected = set(srcs.tolist())
+                        if state == -2:
+                            assert misses[row] == capacity
+                        else:
+                            assert misses[row] == len(
+                                selected - resident_before.get(req_id, set())
+                            )
+                        resident = (
+                            h.manager.resident_pool.device_k_buffer[0].view(
+                                -1, PACKED_ROW_BYTES
+                            )
+                        )
+                        resident_row = int(plan.resident_safe_slots[row].cpu())
+                        if misses[row] > 0:
+                            msrc = plan.miss_sources[
+                                row, : misses[row]
+                            ].cpu().long()
+                            mslot = plan.miss_slots[
+                                row, : misses[row]
+                            ].cpu().long()
+                            phys_m = mapping[msrc]
+                            assert h.written[0][phys_m].all()
+                            slot_rows = torch.tensor(
+                                [
+                                    resident_row * capacity + int(s)
+                                    for s in mslot
+                                ],
+                                dtype=torch.long,
+                                device=h.device,
+                            )
+                            torch.testing.assert_close(
+                                resident[slot_rows].cpu(),
+                                h.expected_packed[0][phys_m],
+                                rtol=0,
+                                atol=0,
+                            )
+                        slots = plan.device_slots[row].cpu().long()[mask]
+                        phys_src = mapping[srcs]
+                        assert h.written[0][phys_src].all()
                         slot_rows = torch.tensor(
-                            [resident_row * capacity + int(s) for s in mslot],
+                            [
+                                resident_row * capacity + int(s)
+                                for s in slots
+                            ],
                             dtype=torch.long,
                             device=h.device,
                         )
                         torch.testing.assert_close(
                             resident[slot_rows].cpu(),
-                            h.expected_packed[0][phys_m],
+                            h.expected_packed[0][phys_src],
                             rtol=0,
                             atol=0,
                         )
-                    slots = plan.device_slots[row].cpu().long()[mask]
-                    phys_src = mapping[srcs]
-                    assert h.written[0][phys_src].all()
-                    slot_rows = torch.tensor(
-                        [resident_row * capacity + int(s) for s in slots],
-                        dtype=torch.long,
-                        device=h.device,
+                        ids = srcs
+                    phys_sel = mapping[ids]
+                    assert h.written[0][phys_sel].all()
+                    expected = reference_attention(
+                        attn_q[row].cpu(),
+                        attn_rope[row].cpu(),
+                        h.expected_payload[0],
+                        phys_sel,
+                        h.layers_meta[0].scaling,
                     )
-                    torch.testing.assert_close(
-                        resident[slot_rows].cpu(),
-                        h.expected_packed[0][phys_src],
-                        rtol=0,
-                        atol=0,
+                    _assert_fp8_attention_close(
+                        out_actual[row],
+                        expected,
+                        f"B05 {tag} row{row} req{req_id} len{new_len}",
                     )
-                    ids = srcs
-                phys_sel = mapping[ids]
-                assert h.written[0][phys_sel].all()
-                expected = reference_attention(
-                    attn_q[row].cpu(),
-                    attn_rope[row].cpu(),
-                    h.expected_payload[0],
-                    phys_sel,
-                    h.layers_meta[0].scaling,
+                    if old_attn_q is not None:
+                        old_ref = reference_attention(
+                            old_attn_q[row].cpu(),
+                            attn_rope[row].cpu(),
+                            h.expected_payload[0],
+                            phys_sel,
+                            h.layers_meta[0].scaling,
+                        )
+                        with pytest.raises(AssertionError):
+                            _assert_fp8_attention_close(
+                                out_actual[row],
+                                old_ref,
+                                f"B05 {tag} old-attn-q",
+                            )
+                written_mask = h.written[0].clone()
+                host_full = (
+                    h.manager.host_kv_buffer[0]
+                    .view(-1, PACKED_ROW_BYTES)
+                    .cpu()
                 )
-                _assert_fp8_attention_close(
-                    out_actual[row],
-                    expected,
-                    f"graph row{row} req{req_id} len{new_len}",
+                return {
+                    "source_ids": plan.source_ids.cpu().clone(),
+                    "misses": list(misses),
+                    "states": list(states),
+                    "caches": list(caches),
+                    "written": written_mask,
+                    "host": host_full[torch.nonzero(written_mask).flatten()].clone(),
+                    "resident": h.manager.resident_pool.device_k_buffer[0][1]
+                    .cpu()
+                    .clone(),
+                    "slot_map": h.manager.resident_pool.device_slot_map[0][1]
+                    .cpu()
+                    .clone(),
+                    "out": out.cpu().clone(),
+                }
+
+            captured = None
+            captured_plan = None
+            captured_out = None
+            if use_graph:
+                set_inputs([None, None])
+                set_fresh([None, None], traj_gen)
+                run()
+                torch.npu.synchronize()
+                captured = torch.npu.NPUGraph()
+                with torch.npu.graph(captured):
+                    captured_plan, captured_out = run()
+            records = []
+
+            def execute(entries, resident_before):
+                set_inputs(entries)
+                set_fresh(entries, traj_gen)
+                if use_graph:
+                    captured.replay()
+                    plan, out = captured_plan, captured_out
+                else:
+                    plan, out = run()
+                return plan, out
+
+            def resident_state(entries):
+                return {
+                    req_id: h.resident_sources(0, req_id)
+                    for req_id, _ in (e for e in entries if e is not None)
+                }
+
+            def step(name, entries, expected_states, old_attn_q=None):
+                before = resident_state(entries)
+                plan, out = execute(entries, before)
+                record = check_step(
+                    plan,
+                    out,
+                    entries,
+                    before,
+                    expected_states,
+                    name,
+                    old_attn_q=old_attn_q,
                 )
+                for entry in entries:
+                    if entry is not None:
+                        req_id, pos = entry
+                        h.seq_len[req_id] = pos + 1
+                records.append(record)
+                return record
 
-        # Warm up and capture a padding-only graph.
-        set_inputs([None, None])
-        randomize_fresh([None, None])
-        run()
-        torch.npu.synchronize()
-        captured = torch.npu.NPUGraph()
-        with torch.npu.graph(captured):
-            plan, out = run()
-        h.manager.resident_pool.reset_rows([1, 2])
-        torch.npu.synchronize()
+            # R1 cold / R2 warm.
+            step("R1_cold", [(1, 2048), None], [-2, None])
+            step("R2_warm", [(1, 2049), None], [-1, None])
+            historical_key = cfg["key"].clone()
 
-        def replay(entries, expected_states):
-            resident_before = {
-                req_id: h.resident_sources(0, req_id)
-                for req_id, _ in (e for e in entries if e is not None)
-            }
-            set_inputs(entries)
-            randomize_fresh(entries)
-            captured.replay()
-            check_replay(plan, out, entries, resident_before, expected_states)
-            for entry in entries:
-                if entry is not None:
-                    req_id, pos = entry
-                    h.seq_len[req_id] = pos + 1
+            # R3: only Index Query changes (swap dim directions).
+            query_before = cfg["query"].clone()
+            query_scale_before = cfg["query_scale"].clone()
+            weights_before = cfg["weights"].clone()
+            key_scale_before = cfg["key_scale"].clone()
+            swapped = torch.zeros((2, FP8_INDEX_HEADS, FP8_INDEX_DIM))
+            half = FP8_INDEX_HEADS // 2
+            swapped[:, :half, 1] = 1.0
+            swapped[:, half:, 0] = 1.0
+            cfg["query"].copy_(swapped.to(device=h.device).to(torch.float8_e4m3fn))
+            assert torch.equal(cfg["query_scale"], query_scale_before)
+            assert torch.equal(cfg["weights"], weights_before)
+            assert torch.equal(cfg["key_scale"], key_scale_before)
+            assert torch.equal(cfg["key"], historical_key)
+            r3 = step("R3_query", [(1, 2050), None], [-1, None])
+            assert not torch.equal(cfg["query"], query_before)
+            assert set(r3["source_ids"][0].tolist()) != set(
+                records[1]["source_ids"][0].tolist()
+            )
 
-        # R1 cold, R2 warm.
-        replay([(1, 2048), None], [-2, None])
-        replay([(1, 2049), None], [-1, None])
-        # R3 dynamic query/scale change: select old alt token 0 + current.
-        changed = {
-            "high": list(range(2, 2049)) + [0],
-            "alt": [],
-            "poison": [2050],
-        }
-        h.configure_index(0, {1: changed}, in_place=True)
-        replay([(1, 2050), None], [-1, None])
-        # R4 padding row isolation.
-        replay([(1, 2051), None], [-1, None])
-        # R5 active request moved to batch row 1.
-        replay([None, (1, 2052)], [None, -1])
-        # Release and reuse: new request 2 prefilled, replay same graph.
-        h.release(1)
-        h.admit(2)
-        h.configure_index(0, {2: pattern1}, in_place=True)
-        h.prefill([2], [0], [2048])
-        replay([(2, 2048), None], [-2, None])
-        h.release(2)
-        assert h.resident_sources(0, 2) == set()
-    finally:
-        h.close()
+            # R4: only Query Scale changes.
+            qs = torch.ones((2, FP8_INDEX_HEADS), dtype=torch.float32)
+            qs[:, :half] = 8.0
+            qs[:, half:] = 4.0
+            query_before = cfg["query"].clone()
+            key_scale_before = cfg["key_scale"].clone()
+            cfg["query_scale"].copy_(qs.to(h.device))
+            assert torch.equal(cfg["query"], query_before)
+            assert torch.equal(cfg["weights"], weights_before)
+            assert torch.equal(cfg["key_scale"], key_scale_before)
+            assert torch.equal(cfg["key"], historical_key)
+            r4 = step("R4_query_scale", [(1, 2051), None], [-1, None])
+            assert set(r4["source_ids"][0].tolist()) != set(
+                r3["source_ids"][0].tolist()
+            )
+
+            # R5: only Key Scale changes (boost old alt token 0).
+            query_before = cfg["query"].clone()
+            query_scale_before = cfg["query_scale"].clone()
+            key_before = cfg["key"].clone()
+            scale_before = cfg["key_scale"].clone()
+            flat = int(cfg["table_cpu"][0, 0].item()) * 128
+            cfg["key_scale"].view(-1)[flat : flat + 1].fill_(3.0)
+            assert torch.equal(cfg["query"], query_before)
+            assert torch.equal(cfg["query_scale"], query_scale_before)
+            assert torch.equal(cfg["weights"], weights_before)
+            assert torch.equal(cfg["key"], key_before)
+            assert (cfg["key_scale"] != scale_before).sum().item() == 1
+            r5 = step("R5_key_scale", [(1, 2052), None], [-1, None])
+            assert 0 in set(r5["source_ids"][0].tolist())
+            assert set(r5["source_ids"][0].tolist()) != set(
+                r4["source_ids"][0].tolist()
+            )
+
+            # R6: only Attention Query changes.
+            old_attn_q = attn_q.clone()
+            index_snapshot = (
+                cfg["key"].clone(),
+                cfg["key_scale"].clone(),
+                cfg["query"].clone(),
+                cfg["query_scale"].clone(),
+                cfg["weights"].clone(),
+            )
+            new_attn_q = torch.randn(
+                attn_q.shape, generator=traj_gen
+            ).to(device=h.device, dtype=torch.bfloat16)
+            attn_q.copy_(new_attn_q)
+            assert not torch.equal(attn_q, old_attn_q)
+            assert torch.equal(cfg["key"], index_snapshot[0])
+            assert torch.equal(cfg["key_scale"], index_snapshot[1])
+            assert torch.equal(cfg["query"], index_snapshot[2])
+            assert torch.equal(cfg["query_scale"], index_snapshot[3])
+            assert torch.equal(cfg["weights"], index_snapshot[4])
+            step("R6_attn_query", [(1, 2053), None], [-1, None], old_attn_q)
+
+            # R7: padding row + request moved to row 1.
+            step("R7_padding_reorder", [None, (1, 2054)], [None, -1])
+
+            # R8: real release -> re-allocation on same slot -> new prefill.
+            h.release(1)
+            new_req = h.allocate()
+            assert new_req == 1
+            assert h.resident_sources(0, 1) == set()
+            assert h.manager.resident_pool.last_prefix[1].cpu().item() == -1
+            h.configure_index(0, {1: pattern}, in_place=True)
+            kv2 = torch.randn(
+                prefill_len, 1, 576, generator=traj_gen
+            ).to(device=h.device, dtype=torch.bfloat16)
+            h.prefill([1], [0], [prefill_len], layer_kv=[kv2])
+            step("R8_new_request", [(1, 2048), None], [-2, None])
+            return records
+        finally:
+            h.close()
+
+    eager_records = run_trajectory(use_graph=False)
+    graph_records = run_trajectory(use_graph=True)
+    assert len(eager_records) == len(graph_records) == 8
+    for step_idx, (eager, graph) in enumerate(zip(eager_records, graph_records)):
+        assert torch.equal(eager["source_ids"], graph["source_ids"]), step_idx
+        assert eager["misses"] == graph["misses"], step_idx
+        assert eager["states"] == graph["states"], step_idx
+        assert eager["caches"] == graph["caches"], step_idx
+        assert torch.equal(eager["written"], graph["written"]), step_idx
+        assert torch.equal(eager["host"], graph["host"]), step_idx
+        assert torch.equal(eager["resident"], graph["resident"]), step_idx
+        assert torch.equal(eager["slot_map"], graph["slot_map"]), step_idx
+        torch.testing.assert_close(
+            eager["out"].float(),
+            graph["out"].float(),
+            rtol=1e-3,
+            atol=1e-3,
+            msg=f"eager/graph output mismatch at step {step_idx}",
+        )
 
 
 def test_a5_b06_cache_pressure_eviction():
@@ -1356,7 +1631,7 @@ def test_a5_b06_cache_pressure_eviction():
         seed=7600,
     )
     try:
-        h.admit(1)
+        assert h.allocate() == 1
         for prefix in (0, 2048, 4096, 6144):
             h.prefill([1], [prefix], [2048])
         assert h.seq_len[1] == 8192
@@ -1413,7 +1688,11 @@ def test_a5_b06_cache_pressure_eviction():
         resident = h.resident_sources(0, 1)
         assert len(resident) == capacity
         h.release(1)
+        reused = h.allocate()
+        assert reused == 1
         assert h.resident_sources(0, 1) == set()
+        assert h.manager.resident_pool.last_prefix[1].cpu().item() == -1
+        h.release(reused)
     finally:
         h.close()
 
@@ -1442,7 +1721,10 @@ def test_a5_b07_repeated_slot_release_reuse():
         previous_payload = None
         previous_mapping = None
         for round_idx in range(10):
-            h.admit(1, contiguous=(round_idx % 2 == 0))
+            req_id = h.allocate(contiguous=(round_idx % 2 == 0))
+            assert req_id == 1
+            assert h.resident_sources(0, 1) == set()
+            assert h.manager.resident_pool.last_prefix[1].cpu().item() == -1
             assert not h.written[0][:context].any()
             h.prefill([1], [0], [1024])
             h.prefill([1], [1024], [1024])
@@ -1467,8 +1749,11 @@ def test_a5_b07_repeated_slot_release_reuse():
                 expect=[{"state": -1, "miss": 1, "cache": capacity}],
             )
             h.release(1)
-            assert h.resident_sources(0, 1) == set()
-            assert h.manager.resident_pool.last_prefix[1].cpu().item() == -1
+        reused = h.allocate()
+        assert reused == 1
+        assert h.resident_sources(0, 1) == set()
+        assert h.manager.resident_pool.last_prefix[1].cpu().item() == -1
+        h.release(reused)
     finally:
         h.close()
 
@@ -1513,7 +1798,7 @@ def test_a5_b08_special_layouts_and_head_padding():
                 "poison": list(range(2049, context)),
             }
             h.configure_index(0, {1: pattern}, variant=variant)
-            h.admit(1)
+            assert h.allocate() == 1
             prefill_kv = _special_kv(2046, h.generator, h.device)
             h.prefill([1], [0], [2046], layer_kv=[prefill_kv])
             h.decode(
@@ -1531,17 +1816,26 @@ def test_a5_b08_special_layouts_and_head_padding():
                 expect=[{"state": -1, "miss": 1, "cache": capacity}],
                 layer_kv=[_special_kv(1, h.generator, h.device)],
             )
-            # Dynamic scale flip: old alt token 0 and current 2049 enter TopK.
-            flipped = {
-                "high": [0] + list(range(1, 2047)) + [2049],
-                "alt": [2047, 2048],
-                "poison": [],
-            }
-            assert len(flipped["high"]) == FP8_TOPK
-            h.configure_index(0, {1: flipped}, variant=variant)
+            # P2-01: isolate the scale variable - keep Key/Query/Weights
+            # unchanged and only boost key_scale of old alt token 0.
+            cfg = h.index_configs[0]
+            key_before = cfg["key"].clone()
+            query_before = cfg["query"].clone()
+            query_scale_before = cfg["query_scale"].clone()
+            weights_before = cfg["weights"].clone()
+            scale_before = cfg["key_scale"].clone()
+            flat = int(cfg["table_cpu"][0, 0].item()) * 128
+            boost = 6.0 if variant == 0 else 32.0
+            cfg["key_scale"].view(-1)[flat : flat + 1].fill_(boost)
+            assert torch.equal(cfg["key"], key_before)
+            assert torch.equal(cfg["query"], query_before)
+            assert torch.equal(cfg["query_scale"], query_scale_before)
+            assert torch.equal(cfg["weights"], weights_before)
+            scale_diff = (cfg["key_scale"] != scale_before).sum().item()
+            assert scale_diff == 1
             before = h.resident_sources(0, 1)
             expected_miss = len({0, 2049} - before)
-            h.decode(
+            results = h.decode(
                 [1],
                 expect=[
                     {
@@ -1552,7 +1846,27 @@ def test_a5_b08_special_layouts_and_head_padding():
                 ],
                 layer_kv=[_special_kv(1, h.generator, h.device)],
             )
+            ids = results[0]["source_ids"][0]
+            ids = ids[ids >= 0]
+            assert 0 in set(ids.tolist())
+            # Ignoring the scale change must yield a different, rejected TopK.
+            table_batch = h._table_for_batch(0, [1])
+            old_scores = _fp8_paged_scores(
+                cfg["query"][0][None],
+                cfg["query_scale"][0][None],
+                cfg["weights"][0][None],
+                cfg["key"],
+                scale_before,
+                table_batch,
+                row=0,
+                length=h.seq_len[1],
+            )
+            with pytest.raises(AssertionError):
+                assert_lim_topk_matches_scores(ids[None], old_scores)
             h.release(1)
+            reused = h.allocate()
+            assert reused == 1
             assert h.resident_sources(0, 1) == set()
+            h.release(reused)
         finally:
             h.close()

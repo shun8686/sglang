@@ -128,7 +128,7 @@ NPU 上 HiSparse 对应 **Sparsity-driven KV Offload**（`SGLANG_NPU_ENABLE_SPAR
   - 字节区间 `[640:656]` 按 FP32 解析得 `(128, 4)` per-tile scale，全部有限且 `> 0`；
   - 独立反量化：`latent_deq = fp8_latent * scale.repeat_interleave(128)`，`||latent_deq - latent|| / ||latent|| < 0.1`；rope 反量化最大误差 `== 0`；
   - **分块独立性（A5-K09）**：4 个 128 维 tile 分别使用 `1 / 64 / 0.01 / 8` 量级的数据；校验 per-tile scale 严格满足 `tile1 > tile3 > tile0 > tile2`，且逐 tile 反量化最大误差 `< 0.15 × tile_max`，可发现 scale 错位/串块；
-  - **极值/零值/微小值（A5-K07）**：全零、常量 1、大幅值 1000/60000、微小值 1e-4、混合分块与负值输入；校验 packed/scale/dequant 全有限无 NaN/Inf，零行反量化严格为 0，非零行 scale `> 0`，rope 字节仍逐字节精确。
+  - **极值/零值/微小值（A5-K07）**：全零、常量 1、大幅值 1000/60000、微小值 1e-4、混合分块与负值输入；FP8 有限值仅检查前 512 字节 latent（避免把 BF16 RoPE / FP32 Scale 字节误解释为 FP8 NaN），校验 scale/dequant 全有限，零行反量化严格为 0，非零行 scale `> 0`，rope 字节仍逐字节精确。
 - **参考实现**：`fp8_cases._dequantize_packed_rows`（纯 CPU torch，不调用被测 kernel）。
 - **覆盖代码**：`python/sglang/srt/hardware_backend/npu/memory_pool_npu.py::pack_dsa_quant_kv_cache`、`fp8_kv_manager.py::FP8SparseKVCacheManager.offload_v2` 的打包步骤。
 
@@ -373,18 +373,18 @@ NPU 上 HiSparse 对应 **Sparsity-driven KV Offload**（`SGLANG_NPU_ENABLE_SPAR
 → 连续 Decode → Release → 新请求同槽位复用 → 再 Prefill
 ```
 
-`FlowHarness` 在每个环节保留独立检查点：CP1 pack 反量化/RoPE 字节、CP2 Host 逐字节发布、CP3 采样 Prefill Attention 独立参考、CP4 独立 FP32 LIM TopK oracle、CP5 miss/命中 slot 字节及状态、CP6 CopySFA 独立 Attention 参考、CP7 Graph Eager/Replay 一致、CP8 release 清理与 written 掩码隔离；参考数据均由原始请求输入独立生成。
+`FlowHarness` 在每个环节保留独立检查点：CP1 pack 反量化/RoPE 字节（仅前 512 字节按 FP8 检查有限值）、CP2 Host 逐字节发布、CP3 采样 Prefill Attention 独立参考、CP4 独立 FP32 LIM TopK oracle、CP5 miss/命中 slot 字节及状态、CP6 CopySFA 独立 Attention 参考、CP7 Graph 与 Eager 逐步差分（source IDs / miss / state / host / resident / attention）、CP8 真实 `alloc_rows/free_rows` 回调清理与 written 掩码隔离；参考数据均由原始请求输入独立生成。请求生命周期不再直接调用 `resident_pool.reset_rows`，而是依赖 `ReqToTokenPool.register_on_alloc_rows` 生产回调。
 
 | 用例 | 入口 | 场景 | 核心断言 |
 |---|---|---|---|
 | A5-B01 | `test_a5_b01_short_request_threshold_and_continuous_decode` | 两组参数：`capacity=2048` Prefill 2046 → Decode 2047/2048/2049 + 连续 16 步；`capacity=4096` Prefill 4094 → 4095/4096/4097 + 连续 16 步 → Release | Dense `-3/miss0/cache0` → Cold `-2/miss=capacity` → Warm `-1/miss1/cache=capacity` 持续 16 步；每步 Prefill/Decode 独立参考一致；Release 后 slot map 清空 |
-| A5-B02 | `test_a5_b02_chunked_prefill_then_sparse_decode` | 长请求 Chunked Prefill `2048+2048+129=4225` → Sparse Decode 32 步 → Release | 历史 chunk KV 正确保留；跨页非连续映射；真实稀疏 Prefill Attention + workspace 复用；Cold 后 31 步 Warm 均 `miss1`；Resident 字节/Attention 独立校验 |
-| A5-B03 | `test_a5_b03_multi_request_dynamic_lifecycle` | 请求 A(128)/B(4225) 混合 Dense+Sparse 批 → Release A → C 复用 slot1 Prefill 2047 → 批重排 `[B,C]` → Release B → C Warm → Release C | 混合批逐行状态/参考；单请求释放不影响存活请求；槽位复用不串 KV；请求加入/退出与批重排 |
-| A5-B04 | `test_a5_b04_multilayer_independent_lim` | 两层真实 Prefill 2048 → 4 步 Decode；两层使用不同 KV、Index Key/Scale/Query(variant 0/1) 与 TopK 集合；第二层 `reuse_metadata=True` | 逐层真实 LIM oracle 与 CopySFA 参考；层间 resident/KV 隔离；Commit 后连续多轮状态正确 |
-| A5-B05 | `test_a5_b05_prefill_then_dynamic_graph_replay` | 真实 Prefill 2048 → NPUGraph 捕获 → Replay：Cold / Warm / Query+Scale 动态修改（TopK 切换）/ Padding / 请求重排 / Release 后新请求 Prefill 再 Replay | 动态输入有效；每轮新 KV 发布与状态更新；padding 行输出 0；新请求不读旧 KV；Eager/Graph/独立参考一致 |
+| A5-B02 | `test_a5_b02_chunked_prefill_then_sparse_decode` | 长请求 Chunked Prefill `2048+2048+129=4225` → Sparse Decode 32 步 → Release；chunk2/3 使用非连续稀疏 indices（历史 head + 近期 tail 混合），并对 sliding-window 会误选的 KV 投毒 | 历史 chunk KV 正确保留；跨页非连续映射；真实稀疏 Prefill Attention + workspace 复用；Cold 后 31 步 Warm 均 `miss1`；Resident 字节/Attention 独立校验 |
+| A5-B03 | `test_a5_b03_multi_request_dynamic_lifecycle` | 请求 A(128)/B(4225) 混合 Dense+Sparse 批 → `free_rows(A)` → C 经真实 `alloc_rows` 回调复用槽位并 Prefill 2047 → 批重排 `[B,C]` → 释放 B/C 并再次 alloc 验证回调清理 | 混合批逐行状态/参考；单请求释放不影响存活请求；真实 alloc/free 回调清理 resident/slot map/last_prefix；槽位复用不串 KV |
+| A5-B04 | `test_a5_b04_multilayer_independent_lim` | Prefill 4224 → 4 步 Decode；Layer 0 选历史前半段（0..2047）+ 新 poison，Layer 1 选历史后半段（2049..4096）+ 新 poison，variant 0/1 不同 Query/Scale；第二层 `reuse_metadata=True` | 逐层真实 LIM oracle 与 CopySFA 参考；两层 TopK 集合重合率 `< topk/4`（实际 1..4）；逐层 resident/KV 隔离；Commit 后连续多轮状态正确 |
+| A5-B05 | `test_a5_b05_prefill_then_dynamic_graph_replay` | Prefill 2048 → Eager 与 Graph 两条相同业务轨迹：R1 Cold / R2 Warm / R3 **仅改 Index Query** / R4 **仅改 Query Scale** / R5 **仅改 Key Scale** / R6 **仅改 Attention Query** / R7 Padding+行重排 / R8 真实释放→同槽位 alloc→新请求 Prefill→同图 Replay | 历史 Index Key 保持不变；每次 TopK 集合与 oracle 一致且发生预期变化；旧 Attention Query 参考必须失败；Eager/Graph 逐步比对 source IDs、miss、state/cache、written/host 字节、resident 字节/slot map、Attention 输出 |
 | A5-B06 | `test_a5_b06_cache_pressure_eviction` | `capacity=4096, top_k=2048`，Prefill 8192（4×2048 Chunk）→ 选择集合 A/B/C 强制全 miss/淘汰 → 再次选择已被淘汰 token → Release | 容量耗尽后淘汰；被淘汰 token 再次访问重新加载且 miss 数正确；slot map 无失效映射；输出/字节均校验 |
-| A5-B07 | `test_a5_b07_repeated_slot_release_reuse` | 同一槽位 10 轮：Prefill(1024+1024) → Decode(Cold+Warm) → Release，每轮变换映射（连续/跨页离散）与 KV 分布 | 旧数据零残留、状态清零、每次 Cold 全量填充与 Warm 增量正确；`written` 掩码在 admit 时清空 |
-| A5-B08 | `test_a5_b08_special_layouts_and_head_padding` | Head padding 组合 `(4→8, 8→8, 12→16, 24→32)`；KV 使用 4 tile 混合量级 `1/64/0.01/8`；动态翻转 Index Scale 使旧 alt token 进入 TopK | 极端/微小/分块 KV 下 pack/attention 数值正确；Head padding 输出仅保留真实 query heads；Scale 翻转后 miss 与独立参考一致 |
+| A5-B07 | `test_a5_b07_repeated_slot_release_reuse` | 同一槽位 10 轮：`alloc_rows` → Prefill(1024+1024) → Decode(Cold+Warm) → `free_rows` → 下一轮 `alloc_rows`（真实回调清理），每轮变换映射（连续/跨页离散）与 KV 分布 | 不再直接调用 `reset_rows`；每轮分配后校验生产回调已清空 resident/slot map/last_prefix；旧数据零残留、`written` 掩码清空、Cold/Warm 状态正确 |
+| A5-B08 | `test_a5_b08_special_layouts_and_head_padding` | Head padding 组合 `(4→8, 8→8, 12→16, 24→32)`；KV 使用 4 tile 混合量级 `1/64/0.01/8`；**固定 Key/Query/Weights，仅修改 token 0 的 Key Scale** 触发 TopK 变化 | 极端/微小/分块 KV 下 pack/attention 数值正确；Head padding 输出仅保留真实 query heads；Key/Query 断言保持不变，仅 1 个 scale 元素变化，忽略该 Scale 的旧 oracle 必须被拒绝 |
 
 > 说明：B01-B08 为主链路全流程；K/C 模块级用例保留用于定位与负向边界。A5-B05 覆盖单 Graph 动态回放，多 Graph 交错（G02）仍见 §7。
 

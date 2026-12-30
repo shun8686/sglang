@@ -472,7 +472,11 @@ def test_pack_dsa_quant_kv_cache_layout_and_dequant():
     assert torch.isfinite(extreme_scale_values).all()
     assert (extreme_scale_values >= 0).all()
     assert (extreme_scale_values[1:] > 0).all()
-    assert torch.isfinite(extreme_packed.view(torch.float8_e4m3fn).float()).all()
+    # Only latent bytes 0..511 are FP8; rope(512..639) and scales(640..655)
+    # are BF16/FP32 and must not be interpreted as FP8 lanes.
+    assert torch.isfinite(
+        extreme_packed[:, :512].contiguous().view(torch.float8_e4m3fn).float()
+    ).all()
     extreme_rope_bytes = (
         extreme_packed[:, 512:640]
         .contiguous()
