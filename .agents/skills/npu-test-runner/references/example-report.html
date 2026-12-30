@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>NPU 测试用例测试报告（参考样例）</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "PingFang SC", "Microsoft YaHei", Arial, sans-serif; background: #f5f6f8; color: #1f2430; line-height: 1.6; }
+  .wrap { max-width: 1600px; margin: 0 auto; padding: 26px 20px 50px; }
+  header h1 { font-size: 22px; margin: 0 0 4px; }
+  header .meta { color: #6b7280; font-size: 13px; }
+  header .meta b { color: #1f2430; }
+  table { width: 100%; table-layout: fixed; border-collapse: collapse; background: #fff; border: 1px solid #d8dce2; font-size: 12.5px; margin-top: 16px; }
+  th, td { border: 1px solid #d8dce2; padding: 8px 9px; text-align: left; vertical-align: top; overflow-wrap: break-word; word-break: break-word; }
+  th { background: #eef0f3; font-weight: 600; white-space: normal; }
+  td.code, pre { font-family: "SF Mono", Consolas, Menlo, monospace; font-size: 11.5px; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-all; margin: 0; }
+  pre { background: #f7f8fa; border: 1px solid #e6e9ee; border-radius: 4px; padding: 6px 8px; }
+  .badge { display: inline-block; padding: 0 8px; border-radius: 10px; font-size: 12px; font-weight: 600; color: #fff; white-space: nowrap; }
+  .b-fail { background: #d6453d; }
+  .b-skip { background: #b7791f; }
+  .b-pass { background: #1d9a5c; }
+  .tag { display: inline-block; padding: 0 6px; border-radius: 4px; font-size: 11.5px; font-weight: 600; margin: 1px 2px 1px 0; white-space: normal; }
+  .t-product { color: #b42318; background: #fee4e2; }
+  .t-test { color: #9a6700; background: #fef0c7; }
+  .t-tbd { color: #6941c6; background: #f4ebff; }
+  .t-env { color: #475467; background: #eef0f3; }
+  .t-fixed { color: #067647; background: #dcfae6; }
+  .cell-title { font-weight: 600; }
+  .where { font-size: 12px; }
+  .note { background: #fff; border: 1px solid #d8dce2; border-radius: 6px; padding: 10px 14px; font-size: 13px; margin-top: 16px; }
+  footer { margin-top: 26px; color: #6b7280; font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>NPU 测试用例测试报告（参考样例）</h1>
+    <div class="meta"><b>日期：</b>2026-12-30　<b>镜像：</b>quay.io/ascend/sglang:cann9.2.0-a3-20261225　<b>容器：</b>dzc-it-tests　<b>环境：</b>199.17.2.4（执行），199.17.2.5（NPU 被占用暂不可用）　<b>用例目录：</b>/home/dzc/code/shun8686/sglang/test/registered/...</div>
+  </header>
+
+  <div class="note">
+    <b>总体结论：</b>4 个用例中 1 个通过、3 个失败。<br>
+    <b>核心产品根因（一条）：</b>Kimi-K3.1 用例与 retraction 用例的失败根因均为 Ascend 后端 decode 输出随并发批处理状态变化（batch-dependent），与 DCP 无关。<br>
+    <b>测试代码问题：</b>HiCache L2 用例为测试期望值问题，已修复并重跑验证。<br>
+    <b>环境问题：</b>首次运行因 HCCL socket 端口 16666 被占用失败，设置 HCCL_NPU_SOCKET_PORT_RANGE 后重跑通过。
+  </div>
+
+  <table>
+    <thead>
+      <tr>
+        <th style="width:12%">测试用例</th>
+        <th style="width:9%">测试结果</th>
+        <th style="width:17%">报错位置（测试方法/位置）</th>
+        <th style="width:25%">报错日志（关键原文）</th>
+        <th style="width:10%">问题类型</th>
+        <th style="width:27%">问题根因</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td class="cell-title">test_npu_dcp_speculative（投机解码开关等价性）</td>
+        <td><span class="badge b-pass">通过</span><br>设置 HCCL 端口范围后重跑，全部检查通过</td>
+        <td class="where"><b>test_npu_dcp_speculative.py 第 13 行</b>（self._run_script）→ <b>speculative.py 第 42 行</b>（服务启动）→ <b>server_runner.py 第 127 行</b>（Server.start 抛 RuntimeError）<br>重跑通过：无报错</td>
+        <td class="code">RuntimeError: create_config:../torch_npu/csrc/distributed/HCCLUtils.cpp:129 HCCL function error: hcclCommInitRootInfoConfig, error code is 7 (resource unavailable)<br>
+        Communication_Error_Bind_IP_Port(EI0020): The IP address 192.3.2.199 and port 16666 have already been bound.</td>
+        <td><span class="tag t-env">环境问题</span><br>（HCCL socket 端口冲突）</td>
+        <td>本机已有其他服务占用 HCCL socket 默认端口 16666，用例服务绑定失败。在 server_env 中加 <code>HCCL_NPU_SOCKET_PORT_RANGE=51000,52000</code> 后重跑通过。该问题与用例本身无关。</td>
+      </tr>
+      <tr>
+        <td class="cell-title">test_npu_dcp_hicache_l2（HiCache L2 KV 往返读写）</td>
+        <td><span class="badge b-pass">通过</span><br>修改期望值后重跑，rank0/rank1 全部通过</td>
+        <td class="where"><b>test_npu_dcp_hicache_l2.py 第 17-24 行</b>（对 rank 0/1 各跑一次）→ <b>hicache_l2.py 第 75-79 行</b>（check：读回的内容等于本 rank 负责的位置）</td>
+        <td class="code">[FAIL] 读回的内容等于本 rank 负责的位置 实际 shape (4, 1, 576)，期望 (4, 576)</td>
+        <td><span class="tag t-test">测试代码问题</span><br><span class="tag t-fixed">已修复</span></td>
+        <td>期望值没处理两件事：① MLA KV 池每行含 head 维度 1，需 squeeze；② 槽位 0 是保留槽位（写入被跳过，读回是全零行），期望值中槽位 0 应填全零。修改期望值后重跑 rank0/rank1 全部通过。</td>
+      </tr>
+      <tr>
+        <td class="cell-title">test_npu_dcp_kimi_k31（Kimi-K3.1 索引分片 dcp=1 对 dcp=2 等价性）</td>
+        <td><span class="badge b-fail">失败</span><br>服务能正常启动，dcp=1 与 dcp=2 的输出等价性检查未通过</td>
+        <td class="where"><b>test_npu_dcp_kimi_k31.py 第 13 行</b>（self._run_script）→ <b>kimi_k31.py 第 74-77 行</b>（checker.check 比较 dcp=1 与 dcp=2 的 logprob）</td>
+        <td class="code">[FAIL] dcp=1 对 dcp=2 的 logprob 差小于 0.001 最大差 1.129e+00；第 1 条文本不同，logprob 最大差 3.099e-02 超过容差</td>
+        <td><span class="tag t-product">产品问题</span><br>（Ascend decode 输出随批处理变化）</td>
+        <td>与结果等价性用例同根因：Ascend 后端 decode 注意力输出随并发批处理状态变化（batch-dependent），dcp=1 与 dcp=2 的请求时序不同导致输出不同，与 DCP 本身无关。修复方向：NPU 上实现批处理无关（batch-invariant）的 decode 计算。</td>
+      </tr>
+      <tr>
+        <td class="cell-title">test_npu_dcp_retraction（回收后重算）</td>
+        <td><span class="badge b-fail">失败</span><br>服务启动后，请求阶段服务崩溃</td>
+        <td class="where"><b>test_npu_dcp_retraction.py 第 13 行</b>（self._run_script）→ <b>retraction.py 第 43 行</b>（并发请求）→ <b>logprob_processor.py 第 99 行</b>（compute_row_log_normalizer）→ <b>logsumexp.py 第 119 行</b>（row_logsumexp 调 Triton 内核编译）</td>
+        <td class="code">triton.compiler.errors.MLIRCompilationError: 'hivm.hir.vcast' op currently don't support cast uint32_t_to_uint64_t_rintmode<br>
+        libbisheng-llc.so not found ... falling back to external bisheng process</td>
+        <td><span class="tag t-product">产品问题</span><br>（NPU Triton 编译失败）</td>
+        <td>服务端 Triton row_logsumexp 内核在 Ascend bisheng 编译器下编译失败（不支持 uint32 转 uint64 的 vcast）。与已知 G10 同根因；临时可在 logsumexp.py 对 NPU 加非 Triton 回退（torch.logsumexp）验证，正式修复需 NPU Triton 后端支持该 cast 或改用 NPU 原生实现。</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <div class="note">
+    <b>日志位置：</b>服务日志见 /home/dzc/dcp-greybox/&lt;用例名&gt;.log；逐项检查结果见 /home/dzc/dcp-greybox/results/&lt;用例名&gt;.json。<br>
+    <b>说明：</b>本文件是参考样例（演示六列表格的填法），实际报告按 assets/test-report-template.html 模板生成。未测或未执行的用例必须列出行并写明原因（卡被占用/权重缺失/平台不支持），不能漏行。
+  </div>
+
+  <footer>NPU 测试执行报告 · 由 npu-test-runner skill 生成</footer>
+</div>
+</body>
+</html>
