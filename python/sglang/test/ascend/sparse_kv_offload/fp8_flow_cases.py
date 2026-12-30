@@ -36,6 +36,9 @@ from sglang.test.ascend.sparse_kv_offload.fixtures import (
     single_rank_parallel_context,
 )
 from sglang.test.ascend.sparse_kv_offload.fp8_cases import (
+    FP8_ATTN_ATOL,
+    FP8_ATTN_REL_L2_MAX,
+    FP8_ATTN_RTOL,
     FP8_INDEX_DIM,
     FP8_INDEX_HEADS,
     FP8_TOPK,
@@ -48,6 +51,38 @@ from sglang.test.ascend.sparse_kv_offload.fp8_cases import (
     _pack_fp8_rows,
     _require_arch35,
 )
+
+
+def _assert_fp8_attention_close_large(actual, expected, msg):
+    """Dtype-aware gate for large-magnitude KV (output dtype is BF16)."""
+    actual_f = actual.float()
+    expected_f = expected.float()
+    ref = expected_f.to(torch.bfloat16).float()
+    diff = (actual_f - ref).abs()
+    rel_l2 = (diff.norm() / ref.norm().clamp_min(1e-12)).item() if diff.numel() else 0.0
+    max_abs = diff.max().item() if diff.numel() else 0.0
+    torch.testing.assert_close(
+        actual_f,
+        ref,
+        rtol=FP8_ATTN_RTOL,
+        atol=FP8_ATTN_ATOL,
+        msg=f"{msg}: max_abs={max_abs:.6f} rel_l2={rel_l2:.6f}",
+    )
+    assert rel_l2 <= FP8_ATTN_REL_L2_MAX, (
+        f"{msg}: rel_l2={rel_l2:.6f} exceeds {FP8_ATTN_REL_L2_MAX}"
+    )
+    if expected_f.dim() >= 1 and expected_f.shape[-1] == 512:
+        actual_tiles = actual_f.reshape(*actual_f.shape[:-1], 4, 128)
+        ref_tiles = ref.reshape(*ref.shape[:-1], 4, 128)
+        for tile in range(4):
+            tile_diff = (
+                actual_tiles[..., tile, :] - ref_tiles[..., tile, :]
+            ).norm()
+            tile_ref = ref_tiles[..., tile, :].norm().clamp_min(1e-12)
+            tile_rel = (tile_diff / tile_ref).item()
+            assert tile_rel <= FP8_ATTN_REL_L2_MAX, (
+                f"{msg}: tile{tile} rel error {tile_rel:.6f}"
+            )
 from sglang.test.ascend.sparse_kv_offload.reference_attention import (
     reference_attention,
 )
@@ -165,8 +200,10 @@ class FlowHarness:
         num_requests: int = 1,
         prefill_workspace_tokens: int = 1024,
         seed: int = 7000,
+        attention_checker=None,
     ):
         self.device = "npu"
+        self.attention_checker = attention_checker or _assert_fp8_attention_close
         self.layers = layers
         self.heads = heads
         self.copy_sfa_heads = copy_sfa_heads or heads
@@ -542,7 +579,7 @@ class FlowHarness:
                             phys_sel,
                             layer_meta.scaling,
                         )
-                        _assert_fp8_attention_close(
+                        self.attention_checker(
                             actual[tok],
                             expected,
                             f"prefill layer{layer_idx} req{req_id} pos{pos}",
@@ -607,6 +644,7 @@ class FlowHarness:
         req_ids,
         *,
         expect=None,
+        layer_expect=None,
         layer_kv=None,
         attn_q=None,
         attn_rope=None,
@@ -734,8 +772,13 @@ class FlowHarness:
                     assert not bool(plan.sparse_rows[row].cpu())
                     assert torch.count_nonzero(actual_all[row]) == 0
                     continue
-                if expect is not None and expect[row] is not None:
-                    exp = expect[row]
+                current_expect = (
+                    layer_expect[layer_idx]
+                    if layer_expect is not None
+                    else expect
+                )
+                if current_expect is not None and current_expect[row] is not None:
+                    exp = current_expect[row]
                     assert states[row] == exp["state"]
                     assert caches[row] == exp["cache"]
                     if isinstance(exp["miss"], tuple):
@@ -817,7 +860,7 @@ class FlowHarness:
                     phys_sel,
                     layer_meta.scaling,
                 )
-                _assert_fp8_attention_close(
+                self.attention_checker(
                     actual_all[row],
                     expected,
                     f"decode layer{layer_idx} req{req_id} len{new_len}",
@@ -1079,21 +1122,89 @@ def test_a5_b04_multilayer_independent_lim():
         seed=7400,
     )
     try:
-        # Layer 0 selects the historical first half; layer 1 selects the
-        # historical second half; both include newly decoded poison tokens.
+        # Layer 0 selects historical first-half tokens (0..2047) + new poison.
         layer0_pattern = {
             "high": list(range(2048)),
             "alt": [],
             "poison": list(range(prefill_len, context)),
         }
-        layer1_pattern = {
-            "high": list(range(2049, 4097)),
-            "alt": [],
-            "poison": list(range(prefill_len, context)),
-        }
         h.configure_index(0, {1: layer0_pattern}, variant=0)
-        h.configure_index(1, {1: layer1_pattern}, variant=1)
         assert h.allocate() == 1
+
+        # Layer 1 uses a fixed multi-band historical Index Key:
+        #   A = 2177..4223 (2047 tokens) score band 12..36
+        #   B = 2049..2175 (127 tokens) score 72
+        #   C = 2179..2304 (126 tokens, overlapping A) score ~102
+        # Query A -> cold selects A + poison (resident = 2048).
+        # Query AB -> warm1 selects B + 2 poison + top1919 A => miss 128.
+        # Query AC -> warm2 selects C + 3 poison + top1919 non-C A => miss 127.
+        # Query A -> warm3 selects A + 4 poison => only new poison misses (1),
+        #   while Layer 0 stays at miss=1 on all warm steps.
+        cfg1 = h.index_configs[1]
+        table_cpu = cfg1["table_cpu"]
+        total_key_pages = h.num_requests * h.pages
+        key_f32 = torch.full(
+            (total_key_pages, 128, 1, 128), -8.0, dtype=torch.float32
+        )
+        scale_f32 = torch.ones(
+            (total_key_pages, 128, 1), dtype=torch.float32
+        )
+
+        def flat_for(positions):
+            pos = torch.tensor(list(positions), dtype=torch.long)
+            pages = table_cpu[0, pos // 128].long()
+            return pages * 128 + pos % 128
+
+        key_view = key_f32.view(-1, 128)
+        scale_view = scale_f32.view(-1)
+        group_a = list(range(2177, 4224))
+        group_b = list(range(2049, 2176))
+        group_c = list(range(2179, 2305))
+        poisons_all = list(range(prefill_len, context))
+        assert len(group_a) == 2047
+        assert len(group_b) == 127
+        assert len(group_c) == 126
+        flat = flat_for(group_a)
+        key_view[flat, 0] = 3.0
+        scale_view[flat] = torch.linspace(4.0, 12.0, len(group_a))
+        flat = flat_for(group_b)
+        key_view[flat, 1] = 3.0
+        scale_view[flat] = 24.0
+        flat = flat_for(group_c)
+        key_view[flat, 2] = 3.0
+        # Keep group C's A-band per-token scale; its higher score comes from
+        # the AC query's per-head query_scale instead.
+        flat = flat_for(poisons_all)
+        key_view[flat, 0] = 16.0
+        scale_view[flat] = 32.0
+        cfg1["key"] = key_f32.to(device=h.device).to(torch.float8_e4m3fn)
+        cfg1["key_scale"] = scale_f32.to(device=h.device)
+        layer1_key_snapshot = cfg1["key"].clone()
+        layer1_scale_snapshot = cfg1["key_scale"].clone()
+
+        def make_layer1_query(kind):
+            q = torch.zeros((1, FP8_INDEX_HEADS, FP8_INDEX_DIM))
+            half = FP8_INDEX_HEADS // 2
+            if kind == "A":
+                q[:, :, 0] = 1.0
+                weights = torch.full((1, FP8_INDEX_HEADS), 1.0 / 32.0)
+            elif kind == "AB":
+                q[:, :half, 0] = 1.0
+                q[:, half:, 1] = 1.0
+                weights = torch.full((1, FP8_INDEX_HEADS), 1.0 / half)
+            else:
+                q[:, :half, 0] = 1.0
+                q[:, half:, 2] = 1.0
+                weights = torch.full((1, FP8_INDEX_HEADS), 1.0 / half)
+            query_scale = torch.ones((1, FP8_INDEX_HEADS), dtype=torch.float32)
+            if kind == "AC":
+                query_scale[:, half:] = 4.0
+            return (
+                q.to(device=h.device).to(torch.float8_e4m3fn),
+                query_scale.to(h.device),
+                weights.to(device=h.device, dtype=torch.bfloat16),
+            )
+
         prefill_kv = [
             torch.randn(prefill_len, 1, 576, generator=h.generator).to(
                 device=h.device, dtype=torch.bfloat16
@@ -1101,21 +1212,48 @@ def test_a5_b04_multilayer_independent_lim():
             for _ in range(2)
         ]
         h.prefill([1], [0], [prefill_len], layer_kv=prefill_kv)
+        query_kinds = ["A", "AB", "AC", "A"]
+        layer1_misses = [capacity, 128, 127, 1]
         seen_layer0_high: set[int] = set()
         seen_layer1_high: set[int] = set()
         for step in range(4):
+            q1, qs1, w1 = make_layer1_query(query_kinds[step])
+            cfg1["query"] = q1
+            cfg1["query_scale"] = qs1
+            cfg1["weights"] = w1
+            assert torch.equal(cfg1["key"], layer1_key_snapshot)
+            assert torch.equal(cfg1["key_scale"], layer1_scale_snapshot)
             layer_kv = [
                 torch.randn(1, 1, 576, generator=h.generator).to(
                     device=h.device, dtype=torch.bfloat16
                 )
                 for _ in range(2)
             ]
-            expect = (
+            expect0 = (
                 {"state": -2, "miss": capacity, "cache": capacity}
                 if step == 0
                 else {"state": -1, "miss": 1, "cache": capacity}
             )
-            results = h.decode([1], expect=[expect, expect], layer_kv=layer_kv)
+            expect1 = (
+                {"state": -2, "miss": capacity, "cache": capacity}
+                if step == 0
+                else {
+                    "state": -1,
+                    "miss": layer1_misses[step],
+                    "cache": capacity,
+                }
+            )
+            results = h.decode(
+                [1],
+                layer_expect=[[expect0], [expect1]],
+                layer_kv=layer_kv,
+            )
+            assert results[0]["misses"][0] == (
+                capacity if step == 0 else 1
+            )
+            assert results[1]["misses"][0] == layer1_misses[step]
+            if step in (1, 2):
+                assert results[0]["misses"][0] != results[1]["misses"][0]
             ids0 = set(
                 results[0]["source_ids"][0][
                     results[0]["source_ids"][0] >= 0
@@ -1131,10 +1269,9 @@ def test_a5_b04_multilayer_independent_lim():
             assert overlap < FP8_TOPK // 4, (
                 f"step {step}: layer TopK overlap too high: {overlap}"
             )
-            # Historical key sets must stay in their own halves.
             poisons = {prefill_len + s for s in range(step + 1)}
             assert ids0 - poisons <= set(range(2048))
-            assert ids1 - poisons <= set(range(2049, 4097))
+            assert ids1 - poisons <= set(range(2049, 4224))
             seen_layer0_high |= ids0
             seen_layer1_high |= ids1
         assert len(seen_layer0_high & seen_layer1_high) < FP8_TOPK // 4
@@ -1635,58 +1772,104 @@ def test_a5_b06_cache_pressure_eviction():
         for prefix in (0, 2048, 4096, 6144):
             h.prefill([1], [prefix], [2048])
         assert h.seq_len[1] == 8192
-        ever_resident: set[int] = set()
 
-        # Step 1: cold fill with selection set A.
-        pattern_a = {"high": list(range(2048)), "alt": [], "poison": list(range(8192, context))}
-        h.configure_index(0, {1: pattern_a})
-        h.decode([1], expect=[{"state": -2, "miss": capacity, "cache": capacity}])
-        resident = h.resident_sources(0, 1)
-        assert len(resident) == capacity
-        ever_resident |= resident
+        # P2-02: fixed historical Index Key with three feature groups; only
+        # the Query switches A -> B -> C -> A to drive selection/eviction.
+        cfg = h.index_configs[0]
+        table_cpu = cfg["table_cpu"]
+        total_key_pages = h.num_requests * h.pages
+        key_f32 = torch.full(
+            (total_key_pages, 128, 1, 128), -8.0, dtype=torch.float32
+        )
+        scale_f32 = torch.ones(
+            (total_key_pages, 128, 1), dtype=torch.float32
+        )
 
-        # Steps 2/3: force all-miss warm selections (sets B/C) outside resident.
-        for _ in range(2):
-            before = h.resident_sources(0, 1)
-            pos = h.seq_len[1]
-            new_len = pos + 1
-            candidates = sorted(set(range(new_len)) - before - {pos})
-            high = [pos] + candidates[: FP8_TOPK - 1]
-            assert len(high) == FP8_TOPK
-            assert not (set(high) & before)
-            h.configure_index(0, {1: {"high": high, "alt": [], "poison": []}})
-            h.decode(
-                [1],
-                expect=[
-                    {"state": -1, "miss": FP8_TOPK, "cache": capacity}
-                ],
+        def flat_for(positions):
+            pos = torch.tensor(list(positions), dtype=torch.long)
+            pages = table_cpu[0, pos // 128].long()
+            return pages * 128 + pos % 128
+
+        key_view = key_f32.view(-1, 128)
+        scale_view = scale_f32.view(-1)
+        groups = {
+            "A": list(range(2048)),
+            "B": list(range(4096, 6144)),
+            "C": list(range(6144, 8192)),
+        }
+        for dim, name in enumerate(("A", "B", "C")):
+            flat = flat_for(groups[name])
+            key_view[flat, dim] = 3.0
+            scale_view[flat] = torch.linspace(4.0, 12.0, 2048)
+        poison_positions = list(range(8192, context))
+        flat = flat_for(poison_positions)
+        key_view[flat, 0] = 16.0
+        key_view[flat, 1] = 16.0
+        key_view[flat, 2] = 16.0
+        scale_view[flat] = 32.0
+        cfg["key"] = key_f32.to(device=h.device).to(torch.float8_e4m3fn)
+        cfg["key_scale"] = scale_f32.to(device=h.device)
+        key_snapshot = cfg["key"].clone()
+        scale_snapshot = cfg["key_scale"].clone()
+
+        def make_query(kind):
+            q = torch.zeros((1, FP8_INDEX_HEADS, FP8_INDEX_DIM))
+            dim = {"A": 0, "B": 1, "C": 2}[kind]
+            q[:, :, dim] = 1.0
+            weights = torch.full((1, FP8_INDEX_HEADS), 1.0 / 32.0)
+            return (
+                q.to(device=h.device).to(torch.float8_e4m3fn),
+                torch.ones((1, FP8_INDEX_HEADS), dtype=torch.float32).to(
+                    h.device
+                ),
+                weights.to(device=h.device, dtype=torch.bfloat16),
             )
+
+        def expected_selected(kind, step):
+            poisons = {8192 + idx for idx in range(step + 1)}
+            hist_count = FP8_TOPK - len(poisons)
+            group = groups[kind]
+            return poisons | set(group[-hist_count:])
+
+        ever_resident: set[int] = set()
+        query_sequence = ["A", "B", "C", "A"]
+        for step, kind in enumerate(query_sequence):
+            q, qs, w = make_query(kind)
+            cfg["query"] = q
+            cfg["query_scale"] = qs
+            cfg["weights"] = w
+            assert torch.equal(cfg["key"], key_snapshot)
+            assert torch.equal(cfg["key_scale"], scale_snapshot)
+            before = h.resident_sources(0, 1)
+            selected = expected_selected(kind, step)
+            expected_miss = (
+                capacity if step == 0 else len(selected - before)
+            )
+            expect = {
+                "state": -2 if step == 0 else -1,
+                "miss": expected_miss,
+                "cache": capacity,
+            }
+            results = h.decode([1], expect=[expect])
+            ids = set(
+                results[0]["source_ids"][0][
+                    results[0]["source_ids"][0] >= 0
+                ].tolist()
+            )
+            assert ids == selected, (
+                f"step {step} {kind}: TopK mismatch "
+                f"missing={sorted(selected - ids)[:5]} "
+                f"extra={sorted(ids - selected)[:5]}"
+            )
+            assert results[0]["misses"][0] == expected_miss
             resident = h.resident_sources(0, 1)
             assert len(resident) == capacity
+            if step == 3:
+                evicted = ever_resident - before
+                reloaded = selected & evicted
+                assert reloaded, "expected evicted set-A tokens to reload"
+                assert expected_miss >= 1
             ever_resident |= resident
-
-        # Step 4: re-select tokens evicted earlier (guaranteed reload).
-        before = h.resident_sources(0, 1)
-        evicted = sorted(ever_resident - before)
-        assert evicted, "expected cache eviction from repeated all-miss sets"
-        pos = h.seq_len[1]
-        new_len = pos + 1
-        extra = sorted(set(range(new_len)) - before - set(evicted) - {pos})
-        high = evicted[: FP8_TOPK - 1] + extra
-        if pos not in high:
-            high = [pos] + high[: FP8_TOPK - 1]
-        else:
-            high = high[:FP8_TOPK]
-        assert len(high) == FP8_TOPK
-        assert not (set(high) & before)
-        assert set(high) & set(evicted)
-        h.configure_index(0, {1: {"high": high, "alt": [], "poison": []}})
-        h.decode(
-            [1],
-            expect=[{"state": -1, "miss": FP8_TOPK, "cache": capacity}],
-        )
-        resident = h.resident_sources(0, 1)
-        assert len(resident) == capacity
         h.release(1)
         reused = h.allocate()
         assert reused == 1
@@ -1789,6 +1972,7 @@ def test_a5_b08_special_layouts_and_head_padding():
             num_requests=1,
             prefill_workspace_tokens=context,
             seed=8000 + idx,
+            attention_checker=_assert_fp8_attention_close_large,
         )
         try:
             variant = 0 if idx % 2 == 0 else 1
