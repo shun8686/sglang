@@ -85,6 +85,7 @@ NPU 上 HiSparse 对应 **Sparsity-driven KV Offload**（`SGLANG_NPU_ENABLE_SPAR
 | `test/registered/npu/basic_function/sparse_kv_offload/test_npu_fp8_manager_device.py` | `nightly-acc-test-4-npu-a5`, `nightly=True` | 180s | A5-C01 ~ A5-C04 + A5-C04b/C06/C06b（FP8 预算/Manager/Decode 动态图/Prefill/真实 Prefill 数值/阈值多步/capacity=4096 阈值） |
 | `test/registered/npu/basic_function/sparse_kv_offload/test_npu_host_pool_mf_nightly.py` | `nightly-acc-test-4-npu-a5`, `nightly=True` | 20s | A5-K05（FP8 packed `HostKVPool`，已移除 `@pytest.mark.skip`） |
 | `test/registered/npu/basic_function/sparse_kv_offload/test_npu_prefill_plan_fp8_a5.py` | `nightly-acc-test-4-npu-a5`, `nightly=True` | 20s | A5-C05（已有 FP8 prefill plan 元数据用例） |
+| `test/registered/npu/basic_function/sparse_kv_offload/test_npu_fp8_flow_device.py` | `nightly-acc-test-4-npu-a5`, `nightly=True` | 300s | **A5-B01 ~ A5-B08 业务全流程**（真实 Prefill→Host→LIM→Resident→CopySFA→Decode→Release/复用，见 §7.5；共用 `fp8_flow_cases.py::FlowHarness`） |
 
 共享实现位于 `python/sglang/test/ascend/sparse_kv_offload/fp8_cases.py`；公共夹具 `fixtures.py::IndexPool` 增加可选 `store_dtype` / `kv_cache_dim` / `indexer_quant_mode` 参数以支持 FP8（默认值保持 BF16 行为不变）。
 
@@ -361,6 +362,31 @@ NPU 上 HiSparse 对应 **Sparsity-driven KV Offload**（`SGLANG_NPU_ENABLE_SPAR
 - 失败信息需保留 seed、参数矩阵与参考差异摘要；attention 断言可直接看到 `max_abs`/`rms` 上下文。
 
 ---
+
+## 7.5 A5 业务全流程用例（B01-B08，主链路）
+
+模块级用例（K01-K08 / C01-C06b）继续作为检查点与负向契约；主链路由 `fp8_flow_cases.py::FlowHarness` 串联真实模块：
+
+```
+请求创建/ Slot 分配 → 真实 Chunked Prefill（FP8 pack → HostKVPool publish → workspace gather → 真实 FP8 Prefill Attention）
+→ 每步 Decode（每层真实 LIM select → resident hit/miss/evict → 真实 FP8 CopySFA → commit）
+→ 连续 Decode → Release → 新请求同槽位复用 → 再 Prefill
+```
+
+`FlowHarness` 在每个环节保留独立检查点：CP1 pack 反量化/RoPE 字节、CP2 Host 逐字节发布、CP3 采样 Prefill Attention 独立参考、CP4 独立 FP32 LIM TopK oracle、CP5 miss/命中 slot 字节及状态、CP6 CopySFA 独立 Attention 参考、CP7 Graph Eager/Replay 一致、CP8 release 清理与 written 掩码隔离；参考数据均由原始请求输入独立生成。
+
+| 用例 | 入口 | 场景 | 核心断言 |
+|---|---|---|---|
+| A5-B01 | `test_a5_b01_short_request_threshold_and_continuous_decode` | 两组参数：`capacity=2048` Prefill 2046 → Decode 2047/2048/2049 + 连续 16 步；`capacity=4096` Prefill 4094 → 4095/4096/4097 + 连续 16 步 → Release | Dense `-3/miss0/cache0` → Cold `-2/miss=capacity` → Warm `-1/miss1/cache=capacity` 持续 16 步；每步 Prefill/Decode 独立参考一致；Release 后 slot map 清空 |
+| A5-B02 | `test_a5_b02_chunked_prefill_then_sparse_decode` | 长请求 Chunked Prefill `2048+2048+129=4225` → Sparse Decode 32 步 → Release | 历史 chunk KV 正确保留；跨页非连续映射；真实稀疏 Prefill Attention + workspace 复用；Cold 后 31 步 Warm 均 `miss1`；Resident 字节/Attention 独立校验 |
+| A5-B03 | `test_a5_b03_multi_request_dynamic_lifecycle` | 请求 A(128)/B(4225) 混合 Dense+Sparse 批 → Release A → C 复用 slot1 Prefill 2047 → 批重排 `[B,C]` → Release B → C Warm → Release C | 混合批逐行状态/参考；单请求释放不影响存活请求；槽位复用不串 KV；请求加入/退出与批重排 |
+| A5-B04 | `test_a5_b04_multilayer_independent_lim` | 两层真实 Prefill 2048 → 4 步 Decode；两层使用不同 KV、Index Key/Scale/Query(variant 0/1) 与 TopK 集合；第二层 `reuse_metadata=True` | 逐层真实 LIM oracle 与 CopySFA 参考；层间 resident/KV 隔离；Commit 后连续多轮状态正确 |
+| A5-B05 | `test_a5_b05_prefill_then_dynamic_graph_replay` | 真实 Prefill 2048 → NPUGraph 捕获 → Replay：Cold / Warm / Query+Scale 动态修改（TopK 切换）/ Padding / 请求重排 / Release 后新请求 Prefill 再 Replay | 动态输入有效；每轮新 KV 发布与状态更新；padding 行输出 0；新请求不读旧 KV；Eager/Graph/独立参考一致 |
+| A5-B06 | `test_a5_b06_cache_pressure_eviction` | `capacity=4096, top_k=2048`，Prefill 8192（4×2048 Chunk）→ 选择集合 A/B/C 强制全 miss/淘汰 → 再次选择已被淘汰 token → Release | 容量耗尽后淘汰；被淘汰 token 再次访问重新加载且 miss 数正确；slot map 无失效映射；输出/字节均校验 |
+| A5-B07 | `test_a5_b07_repeated_slot_release_reuse` | 同一槽位 10 轮：Prefill(1024+1024) → Decode(Cold+Warm) → Release，每轮变换映射（连续/跨页离散）与 KV 分布 | 旧数据零残留、状态清零、每次 Cold 全量填充与 Warm 增量正确；`written` 掩码在 admit 时清空 |
+| A5-B08 | `test_a5_b08_special_layouts_and_head_padding` | Head padding 组合 `(4→8, 8→8, 12→16, 24→32)`；KV 使用 4 tile 混合量级 `1/64/0.01/8`；动态翻转 Index Scale 使旧 alt token 进入 TopK | 极端/微小/分块 KV 下 pack/attention 数值正确；Head padding 输出仅保留真实 query heads；Scale 翻转后 miss 与独立参考一致 |
+
+> 说明：B01-B08 为主链路全流程；K/C 模块级用例保留用于定位与负向边界。A5-B05 覆盖单 Graph 动态回放，多 Graph 交错（G02）仍见 §7。
 
 ## 7. 仍未闭环的 A5 缺口（后续增量）
 
