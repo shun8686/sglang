@@ -20,7 +20,7 @@ SERVER_ENV = {}
 
 
 class PrerequisiteError(Exception):
-    """环境不满足。退出码 2，不算用例失败。"""
+    """环境不满足，用例应跳过而不是失败。"""
 
 
 def load_config(path):
@@ -50,6 +50,16 @@ def require_tiny_model(path, name):
             'DCP 改变每张卡持有的头数，两种配置的权重不同，输出不可比。'
         )
     return str(p)
+
+
+def visible_device_index(card):
+    """Map a configured card ID to the index visible in this process."""
+    visible = os.environ.get('ASCEND_RT_VISIBLE_DEVICES')
+    if visible:
+        devices = [d.strip() for d in visible.split(',') if d.strip()]
+        if str(card) in devices:
+            return devices.index(str(card))
+    return int(card)
 
 
 def base_url(port):
@@ -289,31 +299,7 @@ class Checker:
                 f, ensure_ascii=False, indent=2,
             )
         print(f'RESULT {self.name} {"PASS" if ok else "FAIL"}')
-        sys.exit(0 if ok else 1)
-
-
-def print_plan(name, servers, note=''):
-    print(f'[PLAN] {name}')
-    for s in servers:
-        print(f'  服务 {s.name}: cards={s.cards} port={s.port} env={s.env}')
-        print('    ' + ' '.join(s.command()))
-    if note:
-        print('  ' + note)
-    print('[PLAN] 没有启动任何服务。')
-
-
-def run_main(name, fn):
-    """统一的入口：解析 --config 和 --plan，把前置条件错误变成退出码 2。"""
-    import argparse
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--config', required=True)
-    parser.add_argument('--plan', action='store_true', help='只打印计划，不启动服务')
-    args, rest = parser.parse_known_args()
-    try:
-        fn(load_config(args.config), args, rest)
-    except PrerequisiteError as exc:
-        print(f'RESULT {name} SKIP 前置条件不满足: {exc}')
-        sys.exit(2)
+        return self
 
 
 class MooncakeMaster:
@@ -368,5 +354,93 @@ class MooncakeMaster:
                 self.log_file = None
 
 
+MOONCAKE_MASTER = '127.0.0.1:50051'
+MOONCAKE_LIB = '/usr/local/python3.12.15/lib/python3.12/site-packages/mooncake'
+MEMFABRIC_LIB = (
+    '/usr/local/python3.12.15/lib/python3.12/site-packages/'
+    'mooncake_transfer_engine_memfabric.libs'
+)
+
+
+def mooncake_env():
+    return {
+        'MOONCAKE_MASTER': MOONCAKE_MASTER,
+        'MC_USE_TENT': '1',
+        'MF_PROTOCOL': 'device_sdma',
+        'MF_TRANSFER_TIMEOUT': '10000',
+        'ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE': 'true',
+        'LD_LIBRARY_PATH': MEMFABRIC_LIB + os.pathsep + MOONCAKE_LIB
+                           + os.pathsep + os.environ.get('LD_LIBRARY_PATH', ''),
+    }
+
+
+class SglangRouter:
+    """sglang_router 转发进程，退出时停掉整个进程组。"""
+
+    def __init__(self, name, model, port, prefill_port, decode_port, log_dir):
+        self.name = name
+        self.model = model
+        self.port = port
+        self.log_path = Path(log_dir) / f'{name}.log'
+        self.prefill_port = prefill_port
+        self.decode_port = decode_port
+        self.proc = None
+        self.log_file = None
+
+    def command(self):
+        return [
+            'sgl-router',
+            '--model-id', self.model,
+            '--worker-urls',
+            f'http://127.0.0.1:{self.prefill_port}',
+            f'http://127.0.0.1:{self.decode_port}',
+            '--host', '127.0.0.1',
+            '--port', str(self.port),
+            '--no-tokenizer',
+            '--request-timeout-secs', '1800',
+            '--stale-request-timeout-secs', '1800',
+            '--disable-circuit-breaker',
+        ]
+
+    def start(self):
+        self.log_file = open(self.log_path, 'w', encoding='utf-8')
+        self.proc = subprocess.Popen(
+            self.command(), stdout=self.log_file, stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError(
+                    f'router 启动失败（退出码 {self.proc.returncode}），见 {self.log_path}'
+                )
+            try:
+                if http_ok(base_url(self.port) + '/readiness'):
+                    return self
+            except Exception:
+                pass
+            time.sleep(2)
+        self.stop()
+        raise RuntimeError(f'router 在 120 秒内没有就绪，见 {self.log_path}')
+
+    def stop(self):
+        try:
+            if self.proc is not None and self.proc.poll() is None:
+                os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
+                self.proc.wait(timeout=30)
+        except (ProcessLookupError, PermissionError, subprocess.TimeoutExpired):
+            pass
+        finally:
+            if self.log_file is not None:
+                self.log_file.close()
+                self.log_file = None
+
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(self, exc_type, exc, tb):
+        self.stop()
+
+
 if __name__ == '__main__':
-    print('这是公共模块，直接运行用例脚本。')
+    print('这是公共模块，请通过测试用例导入使用。')

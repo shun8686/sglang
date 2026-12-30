@@ -1,16 +1,14 @@
-import json
 import os
-import subprocess
-import sys
 import unittest
 from pathlib import Path
 
-GREYBOX_DIR = Path(__file__).resolve().parent
+from .server_runner import PrerequisiteError, load_config
+
 CONFIG_ENV = "DCP_GREYBOX_CONFIG"
 
 
 class DcpGreyboxMixin:
-    """Shared config loading and subprocess runner for the DCP greybox tests."""
+    """Shared config loading and unittest helpers for the DCP greybox tests."""
 
     @classmethod
     def setUpClass(cls):
@@ -24,25 +22,28 @@ class DcpGreyboxMixin:
             raise unittest.SkipTest(
                 f"{CONFIG_ENV} does not point to a file: {cls.config_path}"
             )
+        try:
+            cls.config = load_config(cls.config_path)
+        except PrerequisiteError as exc:
+            raise unittest.SkipTest(str(exc))
 
     def _load_config(self):
-        return json.loads(Path(self.config_path).read_text(encoding="utf-8"))
+        return self.config
 
-    def _run_script(self, script, *extra_args):
-        result = subprocess.run(
-            [
-                sys.executable,
-                str(GREYBOX_DIR / script),
-                "--config",
-                self.config_path,
-                *extra_args,
-            ],
-            cwd=str(GREYBOX_DIR),
-            text=True,
-            capture_output=True,
-        )
-        output = result.stdout + result.stderr
-        if result.returncode == 2:
-            self.skipTest(output.strip() or f"{script}: prerequisite not met")
-        self.assertEqual(result.returncode, 0, output)
-        return output
+    def _require(self, requirement, *args, **kwargs):
+        """Call a prerequisite check and skip the test when it is not met."""
+        try:
+            return requirement(*args, **kwargs)
+        except PrerequisiteError as exc:
+            self.skipTest(str(exc))
+
+    def _assert_checks(self, checker):
+        """Save the checker's results and fail the test with its failed checks."""
+        checker.finish()
+        failures = [item for item in checker.items if not item["ok"]]
+        if failures:
+            details = "\n".join(
+                f"{item['label']}: {item['detail']}" if item["detail"] else item["label"]
+                for item in failures
+            )
+            self.fail(f"{checker.name} 失败:\n{details}")
