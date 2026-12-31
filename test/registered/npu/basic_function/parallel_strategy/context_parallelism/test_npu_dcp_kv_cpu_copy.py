@@ -30,15 +30,11 @@ class TestNPUDcpKvCpuCopy(DcpGreyboxMixin, CustomTestCase):
         cards = [c.strip() for c in str(cfg.get("cards", "")).split(",") if c.strip()]
         if len(cards) < 2:
             self.skipTest("DCP KV CPU copy roundtrip needs two NPU cards")
-        c = int(
-            cfg.get(
-                "kv_cpu_copy_dcp_size",
-                cfg.get("hicache_dcp_size", cfg.get("g4_dcp_size", 2)),
-            )
-        )
+        c = int(cfg.get("kv_cpu_copy_dcp_size", 2))
 
         import torch
         import torch_npu  # noqa: F401
+
         from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
         from sglang.srt.runtime_context import get_parallel
 
@@ -85,7 +81,10 @@ class TestNPUDcpKvCpuCopy(DcpGreyboxMixin, CustomTestCase):
                         ).cpu()
                         checker.check(
                             "读回的内容等于本 rank 负责的位置",
-                            all(torch.equal(saved[l][0], expected) for l in range(LAYERS)),
+                            all(
+                                torch.equal(saved[l][0], expected)
+                                for l in range(LAYERS)
+                            ),
                             f"实际 shape {tuple(saved[0][0].shape)}，"
                             f"期望 {tuple(expected.shape)}",
                         )

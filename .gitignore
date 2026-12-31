@@ -283,3 +283,6 @@ artifacts/
 
 # Internal, non-published docs
 internal-docs/
+
+# Local archive of greybox analysis history
+feature-analysis/archive/

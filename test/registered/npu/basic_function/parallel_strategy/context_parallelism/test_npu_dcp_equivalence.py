@@ -39,7 +39,7 @@ class TestNPUDcpEquivalence(DcpGreyboxMixin, CustomTestCase):
         tol = cfg.get("logprob_tol", 1e-3)
         rows = cfg.get("max_total_tokens", 4096)
         port = cfg.get("base_port", 31000)
-        selected = cfg.get("dcp_models", cfg.get("g1_models"))
+        selected = cfg.get("dcp_models")
         candidates = [
             (
                 "dense_mla",

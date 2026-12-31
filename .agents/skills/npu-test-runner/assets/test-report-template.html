@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>NPU 测试用例测试报告（单表）</title>
+<title>NPU 测试用例测试报告</title>
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; font-family: "PingFang SC", "Microsoft YaHei", Arial, sans-serif; background: #f5f6f8; color: #1f2430; line-height: 1.6; }
@@ -23,8 +23,8 @@
   .tag { display: inline-block; padding: 0 6px; border-radius: 4px; font-size: 11.5px; font-weight: 600; margin: 1px 2px 1px 0; white-space: normal; }
   .t-product { color: #b42318; background: #fee4e2; }
   .t-test { color: #9a6700; background: #fef0c7; }
-  .t-tbd { color: #6941c6; background: #f4ebff; }
   .t-env { color: #475467; background: #eef0f3; }
+  .t-doc { color: #175cd3; background: #d1e9ff; }
   .t-fixed { color: #067647; background: #dcfae6; }
   .cell-title { font-weight: 600; }
   .where { font-size: 12px; }
@@ -40,9 +40,11 @@
   </header>
 
   <div class="note">
-    <b>总体结论：</b>G1~G10 全量用例中 <b>4 个通过（G2、G4、G6、G8）、6 个失败（G1、G3、G5、G7、G9、G10）</b>。<br>
-    <b>核心产品根因（一条）：</b>G1、G3、G10 的输出不一致经定位为同一问题——<b>Ascend 后端 decode 注意力输出随并发批处理状态变化（batch-dependent）</b>，与 DCP 无关（dcp_size=1 无 DCP 时并发与单独发送同样不一致，logprob 最大差 1.75）。G5、G9 为平台不支持"单进程 DCP + HiCache"组合（产品代码显式拒绝）；G7 为被测镜像未包含主仓 PR #51689（Kimi-K3.1 的 96 头补齐）；G10 另有 row_logsumexp 的 NPU Triton 编译崩溃，已在镜像内加 NPU 非 Triton 回退验证修复。<br>
-    <b>测试代码问题：</b>G2、G4、G6、G8、G10 的回收场景及准备阶段共 6 处均已修复并重跑验证；当前无待修复的测试代码问题。
+    <b>总体结论：</b>{共 N 个用例，X 个通过、Y 个失败、Z 个跳过}。<br>
+    <b>核心产品根因（一条）：</b>{一句话结论；没有产品问题就写"无"}。<br>
+    <b>测试代码问题：</b>{已修复并重跑验证的项；没有就写"无"}。<br>
+    <b>环境问题：</b>{环境问题的处理；没有就写"无"}。<br>
+    <b>资料问题：</b>{资料与代码不一致的项和提单情况；没有就写"无"}。
   </div>
 
   <table>
@@ -57,186 +59,24 @@
       </tr>
     </thead>
     <tbody>
-      <!-- G1 -->
+      <!-- 每条用例一行。用例名写文件名加语义名称，不用编号。未测或未执行的用例也要列行并写明原因。 -->
       <tr>
-        <td class="cell-title">G1 结果等价<br>（dense_mla 模型与 dsa 模型）<br><span style="font-weight:normal">说明：dense_mla 指 Kimi-K3 结构，dsa 指 GLM-5.3 结构</span></td>
-        <td><span class="badge b-fail">失败</span><br>两种模型都能启动并完成全部请求，但输出等价性检查未通过</td>
-        <td class="where"><b>g1_equivalence.py 第 62-64 行</b>（checker.check，比较四组配置的输出 logprob）</td>
-        <td class="code">dense_mla：[FAIL] dcp_size=1 对 dcp_size=2 的 logprob 差小于 0.001 最大差 1.896e+00；3/16 条文本不同；关闭 Q 投影复制后 dcp_size=2 自身最大差 0.000e+00<br>
-        dsa：[FAIL] dcp_size=1 对 dcp_size=2 的 logprob 差小于 0.001 最大差 1.538e+00；8/16 条文本不同；关闭 decode 阶段计算图后 dcp_size=2 与 dcp_size=1 的最大差仍为 1.538e+00；关闭 Q 投影复制后 dcp_size=2 自身最大差 0.000e+00</td>
-        <td><span class="tag t-product">产品问题</span><br>（Ascend decode 输出随批处理变化，非 DCP 特有）</td>
-        <td>
-          用例比较四种配置：dcp_size=1、dcp_size=2、dcp_size=2 且关闭 decode 阶段计算图（加 --disable-decode-cuda-graph）、dcp_size=2 且关闭 Q 投影复制（加 --no-dcp-replicate-q-proj）。实测 dcp_size=2 与 dcp_size=1 输出不一致：Kimi-K3 最大 logprob 差 1.896，16 条中 3 条文本不同；GLM-5.3 最大 logprob 差 1.538，16 条中 8 条文本不同。关闭 decode 阶段计算图后结果不变，关闭 Q 投影复制后 dcp_size=2 自身结果不变。<br>
-          <b>定位实验（本轮完成）：</b>怀疑过 DCP 合并的 LSE 底数假设（NPU dense MLA 路径硬编码 base-e，通用判定对 ascend 返回 base-2），已在镜像内把合并改为 base-2 重跑 G1：差异仅从 1.896 降到 1.353，文本不同仍 3/16 条，排除该假设，已恢复原代码。<br>
-          进一步实验证明不一致与 DCP 无关：<b>dcp_size=1（完全关闭 DCP）的同一个服务，8 条请求并发发送与逐个单独发送，输出就不同（5/8 条文本不同，logprob 最大差 1.75）</b>；dcp_size=1 下同一请求第二次发送（命中前缀缓存）与第一次也不同（最大差 0.5，文本不同）。说明根因是 Ascend 后端的 decode 注意力路径输出随并发批处理状态变化（batch-dependent，非确定性），DCP 只是放大了差异。产品自带的确定性开关 --enable-deterministic-inference 在镜像中因缺配套 batch_invariant_ops 算子注册而无法启用，上游 #59563《dsa: Deterministic DSA silent incorrectness fix》也只覆盖 CUDA/ROCm，NPU 无对应修复。需要开发在 NPU 路径上实现批处理无关（batch-invariant）的 decode 计算。
-        </td>
-      </tr>
-      <!-- G2 -->
-      <tr>
-        <td class="cell-title">G2 投机解码</td>
-        <td><span class="badge b-pass">通过</span><br>补充 --speculative-eagle-topk 1 后重跑，全部检查通过</td>
-        <td class="where">
-          首次运行失败：<b>g2_spec.py 第 42 行</b>（启动服务）→ <b>common.py 第 127 行</b>（服务进程退出，Server.start 抛 RuntimeError）<br>
-          重跑通过：<b>g2_spec.py 第 51-55 行</b>（比较开、关投机解码的 logprob 与投机接受长度）
-        </td>
-        <td class="code">首次运行 g2_spec-X.log：TypeError: '&gt;' not supported between instances of 'NoneType' and 'int'<br>
-          重跑：[PASS] 开/关投机解码的 logprob 差小于 0.001 最大差 0.000e+00；[PASS] 至少一个请求的 spec_accept_length 大于 1 实际 [1.0666666666666667, 1.0666666666666667, 1.0666666666666667, 1.0666666666666667]</td>
-        <td><span class="tag t-test">测试代码问题</span><br><span class="tag t-fixed">已修复</span></td>
-        <td>首次运行失败是配置文件里的投机解码参数缺少 --speculative-eagle-topk 1，sglang 在检查 DCP 投机解码参数时把空值与整数比较而抛出 TypeError。补上该参数后重跑通过：开、关投机解码的输出 logprob 最大差为 0，投机接受长度 1.0667，dcp_size=2 正常生效。</td>
-      </tr>
-      <!-- G3 -->
-      <tr>
-        <td class="cell-title">G3 DP attention</td>
-        <td><span class="badge b-fail">失败</span><br>服务能正常启动，开、关数据并行注意力的输出等价性检查未通过</td>
-        <td class="where"><b>g3_dp_attention.py 第 57-61 行</b>（checker.check，比较开启与关闭数据并行注意力的 logprob）</td>
-        <td class="code">[FAIL] 开/关 DP attention 的 logprob 差小于 0.001 最大差 1.481e+00；8 条中有 5 条文本不同，最大差分别为 1.481e+00、5.719e-01、6.566e-01、1.283e+00、6.562e-01<br>
-        日志见 /home/dzc/dcp-greybox/g3_dp_attention-X.log、g3_dp_attention-Y.log</td>
-        <td><span class="tag t-product">产品问题</span><br>（Ascend decode 输出随批处理变化）</td>
-        <td>同一组 8 个请求分别发给开启数据并行注意力（--attn-dp-size 2）和未开启数据并行注意力的两个服务，其余参数相同（tp_size=4、dcp_size=2）。开、关数据并行注意力的输出不一致，logprob 最大差 1.481，8 条中 5 条文本不同。结合 G1 的定位实验（dcp_size=1 无 DCP 时并发与单独发送就不一致，最大差 1.75），G3 的差异同样源于 Ascend 后端 decode 输出随并发批处理状态变化，数据并行只是改变了批内请求组合从而触发差异，并非数据并行实现本身的错误。修复方向与 G1 相同：在 NPU 实现批处理无关的 decode 计算。</td>
-      </tr>
-      <!-- G4 -->
-      <tr>
-        <td class="cell-title">G4 HiCache 主机内存层（KV 缓存往返读写）</td>
-        <td><span class="badge b-pass">通过</span><br>修改期望值后重跑：第 0 张和第 1 张加速卡各 3 项检查全部通过</td>
-        <td class="where"><b>g4_hicache_l2.py 第 71-80 行</b>：期望值改为保留槽位 0 对应全零行，重跑通过（第 75-79 行检查、第 82-96 行覆盖与写回检查均通过）</td>
-        <td class="code">[PASS] 读回的内容等于本 rank 负责的位置 实际 shape (4, 1, 576)，期望 (4, 576)<br>
-          [PASS] 覆盖后读回的不是原来的内容<br>
-          [PASS] 写回后再读回，与换出前逐元素相同<br>
-          RESULT g4_hicache_l2-rank0 PASS<br>
-          RESULT g4_hicache_l2-rank1 PASS</td>
-        <td><span class="tag t-test">测试代码问题</span><br><span class="tag t-fixed">已修复</span></td>
-        <td>
-          原用例直接向 MLA KV 池写入 loc=0 到 loc=7，并按 rank::2 期望每个位置都被写入，但产品代码中槽位 0 是留给填充 token 的保留槽位：KV 池分配器（allocator/paged.py 第 441-445 行）的空闲页从 1 开始分配，set_mla_kv_buffer（mem_cache/memory_pool.py 第 5923 行）显式排除 loc==0，产品单测 test_set_mla_kv_buffer.py 第 330-371 行也验证保留槽位 0 不被写入。第 0 张加速卡负责槽位 0、2、4、6，其中槽位 0 按约定保持 0，第 1 张加速卡负责槽位 1、3、5、7 不包含槽位 0。<br>
-          修改方式：在 g4_hicache_l2.py 构造期望值时，把槽位 0 对应的行设为全零，其余槽位仍按实际写入值比较。重跑后两个 rank 的读回、覆盖、写回检查全部通过。该问题属于测试代码问题，不属于产品问题。
-        </td>
-      </tr>
-      <!-- G5 -->
-      <tr>
-        <td class="cell-title">G5 外部存储层<br>（Mooncake 作为 HiCache 外部存储）</td>
-        <td><span class="badge b-fail">失败</span><br>服务启动阶段被拒绝，请求未发出</td>
-        <td class="where">
-          用例入口：<b>g5_l3_storage.py 第 84 行</b>（启动服务）→ <b>common.py 第 127 行</b>（服务进程退出，Server.start 抛 RuntimeError）<br>
-          实际抛错点：sglang 的 <b>cache_controller.py 第 752 行</b>（attach_storage_backend 抛出 NotImplementedError），调用方是 <b>hybrid_cache_controller.py 第 569 行</b>
-        </td>
-        <td class="code">NotImplementedError: HiCache L3 with DCP requires a generic MLA page layout.<br>（mooncake_master 已正常启动；服务日志见 /home/dzc/dcp-greybox/g5_l3_storage.log）</td>
-        <td><span class="tag t-product">产品问题</span><br>（Ascend 不支持该功能组合）</td>
-        <td>
-          当前用例在同一个服务进程中同时开启 dcp_size=2 和 HiCache 外部存储（Mooncake）。Ascend 上 Kimi-K3 这类多头潜在注意力模型的 HiCache 主机内存布局会被强制设为按层拆分或按页拆分的布局，而 DCP 同时使用外部存储时只接受非拆分布局，因此服务启动时抛出 NotImplementedError 拒绝运行。如果换成 GLM-5.3 结构，代码也会因“该结构的 DCP 只支持 ROCm 上的 HiCache”拒绝启动。<br>
-          仓库里的同类参考用例采用 prefill 与 decode 分离部署：prefill 侧开启 HiCache 和 Mooncake 外部存储（dcp_size=1），decode 侧开启 DCP（不开启 HiCache），没有在同一个进程中同时开启两者；并且该用例标记为 disabled="mooncake testcase"。因此 Ascend 目前不支持单进程同时开启 DCP 和 HiCache 外部存储。
-        </td>
-      </tr>
-      <!-- G6 -->
-      <tr>
-        <td class="cell-title">G6 prefill 与 decode 分离<br>（decode 侧开启 DCP）</td>
-        <td><span class="badge b-pass">通过</span><br>修正断言后第 2 轮 7 项检查全部通过</td>
-        <td class="where">
-          首次失败是测试断言写错：<b>g6_pd_sep.py 第 170-175 行</b>（检查响应 meta 是否包含 prefill、decode、分离标识字段）<br>
-          已改为 <b>g6_pd_sep.py 第 174-193 行</b>（检查服务端角色信息与 prefill 日志中的预填充次数）
-        </td>
-        <td class="code">首次运行：[FAIL] 响应 meta 有 PD 分离输出 实际 keys ['cached_tokens', 'cached_tokens_details', 'completion_tokens', 'decode_prebuilt_finish_time', 'dp_rank', 'e2e_latency', 'finish_reason', 'forward_entry_time', 'id', 'input_token_logprobs', 'num_retractions', 'output_token_logprobs']<br>
-          修正后：prefill 侧角色为 prefill、decode 侧角色为 decode；4 条请求各跑 2 次，输出文本全部一致；prefill 日志中 64 token 的预填充批次出现 8 次；decode 侧 dcp_size=2、通信后端 a2a、max_total_num_tokens=4096 等 4 项检查全部通过</td>
-        <td><span class="tag t-test">测试代码问题</span><br><span class="tag t-fixed">已修复</span></td>
-        <td>首次失败是因为测试误以为 /generate 接口的响应 meta 会包含 prefill、decode 分离标识字段，但该接口实际没有这些字段；改为检查服务端角色信息和 prefill 日志中的预填充次数后重跑通过。实际链路正常：prefill 服务使用第 0、1 张加速卡（tp_size=2、dcp_size=1），decode 服务使用第 2、3 张加速卡（tp_size=2、dcp_size=2），两者通过 Mooncake 传输 KV 缓存，请求由 sgl-router 转发；相同请求两次输出一致，decode 侧 DCP 已生效。</td>
-      </tr>
-      <!-- G7 -->
-      <tr>
-        <td class="cell-title">G7 Kimi-K3.1（索引分片）</td>
-        <td><span class="badge b-fail">失败</span><br>dcp_size=1 服务启动并完成 4 条请求；dcp_size=2 服务启动预热阶段失败，退出码 -9</td>
-        <td class="where">
-          用例侧：<b>g7_kimi_k31.py 第 70 行</b>（启动 dcp_size=2 服务）→ <b>common.py 第 127 行</b>（服务进程退出，Server.start 抛 RuntimeError）<br>
-          服务端实际抛错点：镜像内 <b>/sgl-workspace/sglang/python/sglang/srt/hardware_backend/npu/attention/dsa_dcp.py 第 75 行</b>（调用 sparse_flash_attention）
-        </td>
-        <td class="code">RuntimeError: g7_kimi_k31-B 启动失败（退出码 -9），见 /home/dzc/dcp-greybox/g7_kimi_k31-B.log<br>
-          [ERROR] group num should be in 1 ~ 64, 128, but got 96<br>
-          RuntimeError: sparse_flash_attention workspace query failed: ... Execution_Error(EZ1008): Failed to execute operator SglSparseFlashAttention_0. Reason: Failed to execute tiling function. ... [ERROR] group num should be in 1 ~ 64, 128, but got 96</td>
-        <td><span class="tag t-product">产品问题</span><br>（被测镜像未包含主仓 PR #51689）</td>
-        <td>
-          本轮已用 Kimi-K3.1-Pro-w4a8 的配置生成 4 层小模型 /home/dzc/dcp-greybox/tiny-kimi-k31 并执行。dcp_size=1 服务正常完成 4 条请求；dcp_size=2 服务在启动预热阶段调用稀疏注意力算子 sparse_flash_attention 时报错：分组数（此处为注意力头数）96 不在算子允许的 1 至 64 或 128 范围内，算子 tiling 失败，进程随后被杀掉（退出码 -9）。<br>
-          Kimi-K3.1 共有 96 个注意力头；仓库代码 dsa_dcp.py 第 78-83 行已有把 96 个头补齐到 128 个头的处理，但被测镜像自带的同名文件第 75 行直接调用算子，没有这段补齐代码，因此被测镜像在 Kimi-K3.1 的 DCP 场景下启动失败。<br>
-          对应主仓 PR：sgl-project/sglang#51689《[Feat] [NPU] dcp: Support Kimi K3.1》（仓库提交 151b619e5a，提交时间 2026-12-22）。该提交同时修改了 dsa_dcp.py、dsa_index_k.py、ascend_backend.py、dcp.py 等 15 个文件；被测镜像的代码快照提交是 23294506f《Import GLM-5.4 Ascend NPU code snapshot》（2026-12-24），其仓库历史中没有 151b619e5a 这个提交，也就是镜像虽然快照时间更晚，但源分支没有包含 PR #51689，因此缺少这段 96 头补齐和相关支持代码。
-        </td>
-      </tr>
-      <!-- G8 -->
-      <tr>
-        <td class="cell-title">G8 extend 双路径</td>
-        <td><span class="badge b-pass">通过</span><br>修改路径判断方式后重跑，全部检查通过</td>
-        <td class="where"><b>g8_extend_paths.py 第 78-90 行</b>：改为按 dcp_extend_gathers_kv 的配置和字节数规则确认两端路径，再比较输出；两条路径输出比对在第 91-96 行通过</td>
-        <td class="code">[PASS] E 的配置按 dcp_extend_gathers_kv 规则走 KV 收集路径（MAX_TOKENS=0）<br>
-          [PASS] F 的配置按字节数规则走 query 路径 {'heads': 64, 'row_bytes': 1152, 'per_query_token_bytes': 205056}<br>
-          [PASS] 两条路径的 logprob 差小于 0.001 最大差 0.000e+00；[]<br>
-          RESULT g8_extend_paths PASS</td>
-        <td><span class="tag t-test">测试代码问题</span><br><span class="tag t-fixed">已修复</span></td>
-        <td>
-          原用例用日志里是否出现“DCP extend gather buffer”判断 F 是否走 query 路径，但该缓冲区是两条路径共用的，初始化时都会打印；并且 F 的第一条请求是没有缓存的 1000 token 前缀，按字节数规则本身就会走 KV 收集路径，也会打印该日志，所以原检查必然误判为失败。<br>
-          修改方式：去掉两处基于该日志的路径判断，改为按产品的 dcp_extend_gathers_kv 规则检查配置（MAX_TOKENS=0 强制 KV 收集；F 的前缀字节数 1000×1152 大于 4 个新 token 的 query 字节数 4×205056，确定走 query 路径），保留输出一致性比较。重跑后 E、F 的 logprob 最大差为 0，全部检查通过。
-        </td>
-      </tr>
-      <!-- G9 -->
-      <tr>
-        <td class="cell-title">G9 驱逐（HiCache）</td>
-        <td><span class="badge b-fail">失败</span><br>服务无法启动</td>
-        <td class="where"><b>g9_eviction.py 第 43 行</b>（启动服务）→ <b>common.py 第 127 行</b>（服务进程退出码 1，Server.start 抛 RuntimeError）</td>
-        <td class="code">g9_eviction.log：ValueError: DSA DCP supports HiCache only on ROCm.</td>
-        <td><span class="tag t-product">产品问题</span><br>（Ascend 平台未实现该功能组合）</td>
-        <td>sglang 在启动参数校验时直接限制（arg_groups/model_overrides/deepseek_v2.py 第 135-136 行）：GLM-5.3 这类结构的 DCP 只有在 ROCm 平台才支持 HiCache，在 Ascend 上会抛出 ValueError 拒绝启动。该限制发生在参数校验阶段，与 page_size 无关，本轮没有重跑。</td>
-      </tr>
-      <!-- G10 -->
-      <tr>
-        <td class="cell-title">G10 回收</td>
-        <td><span class="badge b-fail">失败</span><br>已修改用例并重跑：请求回收检查通过（实际回收次数 [0, 3, 10, 6, 1, 4, 11, 7]）；带 logprob 的回收崩溃已通过在镜像内给 row_logsumexp 增加 NPU 非 Triton 回退修复验证（不再崩溃）；并发与单发的输出文本核对仍失败（0/8 条相同）</td>
-        <td class="where">
-          回收检查：<b>g10_retraction.py 第 43-47 行</b>（检查 num_retractions 大于 0，本次已通过）<br>
-          输出文本一致性检查：<b>g10_retraction.py 第 49-53 行</b>（比较并发发送与逐个单独发送的文本，本次 0/8 条相同）<br>
-          返回 logprob 时的服务端崩溃位置：镜像内 <b>layers/logsumexp.py 第 105-129 行</b>（row_logsumexp 的 Triton 内核 _row_logsumexp_kernel 编译失败），调用来自 <b>layers/logprob_processor.py 第 96 行</b> 和 <b>layers/logits_processor.py 第 1033 行</b>
-        </td>
-        <td class="code">崩溃轮日志：triton.compiler.errors.MLIRCompilationError: [ConvertLinalgIRToBinary] ... error: 'hivm.hir.vcast' op currently don't support cast uint32_t_to_uint64_t_rintmode ... Failed to run BiShengIR pipeline（回收 7 次后出现）<br>
-          修复验证轮（镜像内 row_logsumexp 增加 NPU 非 Triton 回退：device.type==npu 时用 torch.logsumexp）：<br>
-          [PASS] 至少一个请求被回收过（num_retractions 大于 0）实际 [0, 3, 10, 6, 1, 4, 11, 7]<br>
-          [FAIL] 并发时的输出文本与单独发送时相同 0/8 条相同<br>
-          RESULT g10_retraction FAIL<br>
-          输出文件：g10_retraction_dsa_v5.out（带 logprob、修复前崩溃轮）、g10_retraction_dsa_v6.out（NPU 回退修复后，不再崩溃）</td>
-        <td><span class="tag t-test">测试代码问题</span><br><span class="tag t-fixed">已修复（强制回收场景）</span><br><span class="tag t-product">产品问题</span><br>（1. 并发/回收后输出文本不一致；2. NPU 上 row_logsumexp Triton 内核编译崩溃，镜像内已临时修复验证）</td>
-        <td>
-          测试代码修改：调度器在接收请求时按“提示长度 + max_new_tokens + 页对齐余量”预留 KV 容量，池缩小后新请求只会排队，运行中的请求不会超出预留量，所以自然情况下不会触发回收。本次在启动服务的环境变量中加入产品自带的回收调试开关 SGLANG_TEST_RETRACT=1、SGLANG_TEST_RETRACT_INTERVAL=50；重跑后请求回收生效，8 个请求的 num_retractions 为 [0, 3, 10, 6, 1, 4, 11, 7]，日志共出现 84 次 “Testing retraction. #retracted_reqs: 1”。<br>
-          产品问题 1：请求回收生效后，并发发送与逐个单独发送的输出文本仍然 0/8 条相同（未强制回收的先前两轮也只有 0/8 和 2/8 条相同）。结合 G1 的定位实验（dcp_size=1 无 DCP 时并发与单独发送就不一致，最大差 1.75），该不一致与 DCP 无关，根因是 Ascend 后端的 decode 输出随并发批处理状态变化（batch-dependent），回收只是改变了请求在批中的组合。修复方向与 G1、G3 相同：在 NPU 实现批处理无关的 decode 计算。<br>
-          产品问题 2（已定位并临时修复验证）：带 return_logprob=True 时，强制回收若干次后服务端在计算 logprob 的 row_logsumexp Triton 内核编译阶段崩溃，BiSheng 编译器不支持 uint32 到 uint64 的 vcast 转换（_row_logsumexp_kernel 里 program_id 转 int64）。在镜像内给 row_logsumexp 增加 NPU 非 Triton 回退（用 torch.logsumexp）后重跑，回收与 logprob 计算全程不再崩溃；该修改仅为验证用临时补丁，正式修复建议合并到产品代码（给 NPU 平台的 row_logsumexp 增加非 Triton 回退或改写内核避免 int64 转换）。
-        </td>
-      </tr>
-      <!-- 准备阶段 -->
-      <tr>
-        <td class="cell-title">（准备阶段 · 公共问题，影响全部用例）</td>
-        <td>已修复，不影响当前测试结果</td>
-        <td class="where">
-          <b>common.py 第 181 行</b>（server_args 拼接 --cuda-graph-max-bs-decode）<br>
-          <b>make_tiny_model.py 第 83-90 行</b>（复制模型文件时未过滤量化描述文件）<br>
-          <b>make_tiny_model.py 第 88-101 行</b>（加载 Kimi-K3 远程模型代码）<br>
-          <b>common.py 第 178-180 行</b>（page_size 与 mem-fraction-static 默认值），配合 config.json 的 page_size=128、mem_fraction_static=0.8<br>
-          <b>config.json 的 spec_args</b>（补充 --speculative-eagle-topk 1）<br>
-          <b>g7_kimi_k31.py 第 23-28 行</b>（读取 index_topk 时兼容 text_config.dsa_config 嵌套结构）
-        </td>
-        <td class="code">error: ambiguous option: --cuda-graph-max-bs could match --cuda-graph-max-bs-decode, -prefill<br>
-          AssertionError: init para dtype and loaded weight dtype should be the same<br>
-          cannot import name 'OutputRecorder' ...；ImportError: Plese run pip install -U fla-core<br>
-          blockSize of FusedInferAttentionScore has incorrect value 1 ... [16,1024]；Not enough GPU memory for hybrid state cache. max_mamba_cache_size=-72；npu_lightning_indexer: Parameter key ... incorrect shape 4098,1,1,128. block_size of key must be a multiple of 16 and be within the range (0,1024]<br>
-          TypeError: '&gt;' not supported between instances of 'NoneType' and 'int'<br>
-          RESULT g7_kimi_k31 SKIP 前置条件不满足: tiny_k31_dir 不是模型目录（没有 config.json）</td>
-        <td><span class="tag t-test">测试代码问题</span><br><span class="tag t-fixed">已修复</span></td>
-        <td>
-          脚本原来使用旧的 --cuda-graph-max-bs 参数，新版 sglang 已拆成 decode 和 prefill 两个参数，导致命令行解析歧义；生成小模型时误把源目录的量化描述文件复制过去，sglang 因此误判为量化模型，导致初始化参数类型与权重类型不一致；Kimi-K3 远程模型代码与容器内 transformers 5.19 不兼容（缺少 OutputRecorder、tie_weights 签名不接受额外参数、_tied_weights_keys 类型为列表）且缺少 fla-core 包；page_size=1 使 Ascend 上 FusedInferAttentionScore 的 blockSize 不合法，且使 GLM-5.3 的 npu_lightning_indexer 收到的 key 第二维 block_size 等于 1，从而触发“16 的倍数且在 (0,1024] 内”的校验失败，改为 page_size=128 后这些用例均可启动；mem_fraction_static=0.2 时内存不足导致 mamba 缓存大小为负数，改为 0.8 后正常；投机解码参数缺少 --speculative-eagle-topk 1，导致空值与整数比较抛出 TypeError；Kimi-K3.1 的 index_topk 位于 text_config.dsa_config 下，原检查只读顶层导致误判，已改为同时读取该字段。
-        </td>
+        <td class="cell-title">{用例文件名（语义名称）}</td>
+        <td><span class="badge b-fail">失败</span><br>{一句话结果}</td>
+        <td class="where"><b>{文件名 第 N 行}</b>（{测试方法或检查}）→ <b>{文件名 第 N 行}</b>（{抛错位置}）</td>
+        <td class="code">{报错日志关键原文；通过就写关键检查结果}</td>
+        <td><span class="tag t-product">产品问题</span></td>
+        <td>{先说结论，再给直接原因和代码位置}</td>
       </tr>
     </tbody>
   </table>
 
   <div class="note">
-    <b>日志与结果位置：</b>/home/dzc/dcp-greybox/ —— <b>results/*.json</b>（逐项检查结果）、<b>&lt;用例名&gt;.log</b>（各服务进程日志）、<b>g1_dense_mla.out / g1_dense_mla2.out</b>（G1 的 Kimi-K3 输出）、<b>g1_dsa_page128.out</b>（G1 的 GLM-5.3 输出）、<b>g2_spec_dsa_page128.out / g2_spec_dsa_page128_v2.out</b>（G2 两轮输出）、<b>g3_dp_attention_dsa_page128.out</b>（G3 输出）、<b>g5_run.out</b>（G5 输出）、<b>g6_run.out / g6_run2.out</b>（G6 两轮输出）、<b>g7_run.out</b>（G7 输出）、<b>g8_extend_paths_dsa_page128.out / g8_extend_paths_dsa_v2.out</b>（G8 两轮输出）、<b>g10_retraction.out / g10_retraction_dsa_v2.out / g10_retraction_dsa_v4.out / g10_retraction_dsa_v6.out</b>（G10 多轮输出）、<b>run_all_full.out</b>（全量输出）。<br>
-    本轮 G1 定位实验输出：<b>g1_lse_base2_test.out</b>（LSE 底数假设验证）、<b>diag_g1_determinism.out</b>（dcp_size=2 两次发送自洽性）、<b>diag_g1_cachehit.out</b>（缓存命中 vs 首次发送）、<b>diag_g1_batch.out</b>（dcp_size=1 并发 vs 单独）。<br>
-    辅助文件：<b>build_tiny_k31.py</b>（生成 tiny-kimi-k31 小模型）、<b>config_dsa.json</b>（GLM-5.3 配置）、<b>config_g7.json</b>（G7 使用第 2、3 张加速卡、端口 31100 的配置）、<b>diag_*.py</b>（定位实验脚本）。
+    <b>日志位置：</b>{服务日志路径}；{逐项检查结果路径}。<br>
+    <b>说明：</b>用户给出的用例全部列出；未测或未执行的用例在"测试结果"和"问题根因"里写明原因（卡被占用、权重缺失、平台不支持）。
   </div>
 
-  <footer>
-    DCP 灰盒用例测试报告 · 2026-12-29 · 覆盖 G1 至 G10 全量用例 · 当前结果：G2、G4、G6、G8 通过；G1、G3、G5、G7、G9、G10 失败 · 产品问题：G1、G3、G10（Ascend decode 输出 batch-dependent）、G5（Ascend 不支持单进程 DCP+HiCache 外部存储）、G7（被测镜像未包含主仓 PR #51689）、G9（DSA DCP 的 HiCache 仅 ROCm）、G10 附加 row_logsumexp NPU Triton 编译崩溃（镜像内已临时修复验证）；测试代码问题全部已修复：G2、G4、G6、G8、G10 的强制回收场景、准备阶段
-  </footer>
+  <footer>NPU 测试执行报告 · {日期}</footer>
 </div>
 </body>
 </html>

@@ -23,8 +23,8 @@
   .tag { display: inline-block; padding: 0 6px; border-radius: 4px; font-size: 11.5px; font-weight: 600; margin: 1px 2px 1px 0; white-space: normal; }
   .t-product { color: #b42318; background: #fee4e2; }
   .t-test { color: #9a6700; background: #fef0c7; }
-  .t-tbd { color: #6941c6; background: #f4ebff; }
   .t-env { color: #475467; background: #eef0f3; }
+  .t-doc { color: #175cd3; background: #d1e9ff; }
   .t-fixed { color: #067647; background: #dcfae6; }
   .cell-title { font-weight: 600; }
   .where { font-size: 12px; }
@@ -44,6 +44,7 @@
     <b>核心产品根因（一条）：</b>Kimi-K3.1 用例与 retraction 用例的失败根因均为 Ascend 后端 decode 输出随并发批处理状态变化（batch-dependent），与 DCP 无关。<br>
     <b>测试代码问题：</b>HiCache L2 用例为测试期望值问题，已修复并重跑验证。<br>
     <b>环境问题：</b>首次运行因 HCCL socket 端口 16666 被占用失败，设置 HCCL_NPU_SOCKET_PORT_RANGE 后重跑通过。
+    <b>资料问题：</b>无。
   </div>
 
   <table>
@@ -90,14 +91,14 @@
         <td class="code">triton.compiler.errors.MLIRCompilationError: 'hivm.hir.vcast' op currently don't support cast uint32_t_to_uint64_t_rintmode<br>
         libbisheng-llc.so not found ... falling back to external bisheng process</td>
         <td><span class="tag t-product">产品问题</span><br>（NPU Triton 编译失败）</td>
-        <td>服务端 Triton row_logsumexp 内核在 Ascend bisheng 编译器下编译失败（不支持 uint32 转 uint64 的 vcast）。与已知 G10 同根因；临时可在 logsumexp.py 对 NPU 加非 Triton 回退（torch.logsumexp）验证，正式修复需 NPU Triton 后端支持该 cast 或改用 NPU 原生实现。</td>
+        <td>服务端 Triton row_logsumexp 内核在 Ascend bisheng 编译器下编译失败（不支持 uint32 转 uint64 的 vcast）。与回收后重算用例同根因；临时可在 logsumexp.py 对 NPU 加非 Triton 回退（torch.logsumexp）验证，正式修复需 NPU Triton 后端支持该 cast 或改用 NPU 原生实现。</td>
       </tr>
     </tbody>
   </table>
 
   <div class="note">
     <b>日志位置：</b>服务日志见 /home/dzc/dcp-greybox/&lt;用例名&gt;.log；逐项检查结果见 /home/dzc/dcp-greybox/results/&lt;用例名&gt;.json。<br>
-    <b>说明：</b>本文件是参考样例（演示六列表格的填法），实际报告按 assets/test-report-template.html 模板生成。未测或未执行的用例必须列出行并写明原因（卡被占用/权重缺失/平台不支持），不能漏行。
+    <b>说明：</b>本文件是参考样例（演示六列表格的填法），实际报告按 assets/test-report-template.html 模板生成。未测或未执行的用例必须列出行并写明原因（卡被占用/权重缺失/平台不支持），不能漏行。用例文件名以本次执行时为准。
   </div>
 
   <footer>NPU 测试执行报告 · 由 npu-test-runner skill 生成</footer>

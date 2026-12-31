@@ -20,6 +20,7 @@ from sglang.test.ascend.context_parallelism.server_runner import (
     Server,
     SglangRouter,
     assert_dcp_active,
+    base_url,
     generate,
     http_get,
     make_ids,
@@ -44,7 +45,7 @@ class TestNPUDcpPdSeparation(DcpGreyboxMixin, CustomTestCase):
         )
         rows = cfg.get(
             "pd_separation_max_total_tokens",
-            cfg.get("g6_max_total_tokens", cfg.get("max_total_tokens", 1024)),
+            cfg.get("max_total_tokens", 1024),
         )
         base = cfg.get("base_port", 31000)
         prefill_port, decode_port, router_port = base, base + 1, base + 2

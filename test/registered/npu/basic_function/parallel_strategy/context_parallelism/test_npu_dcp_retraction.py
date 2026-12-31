@@ -34,10 +34,7 @@ class TestNPUDcpRetraction(DcpGreyboxMixin, CustomTestCase):
         model = self._require(
             require_tiny_model, cfg.get("tiny_glm_dir"), "tiny_glm_dir"
         )
-        rows = cfg.get(
-            "retraction_max_total_tokens",
-            cfg.get("g10_max_total_tokens", 2048),
-        )
+        rows = cfg.get("retraction_max_total_tokens", 2048)
         port = cfg.get("base_port", 31000)
         server = Server(
             NAME,
